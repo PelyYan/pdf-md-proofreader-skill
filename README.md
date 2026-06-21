@@ -83,6 +83,28 @@ The skill expects the agent to:
 - Run the final readiness command before delivery.
 - Deliver only `paper.corrected.md` unless supporting files are requested.
 
+## Long-Running Jobs And Interruptions
+
+This workflow is not fully automatic. High-fidelity proofreading often requires visual PDF checks, table/formula verification, ledger updates, and repeated validation rounds. Long papers may take a long time, and an agent session may pause, compact its context, or stop before the final `READY` verdict.
+
+You normally do **not** need to start over. Ask the agent to continue the same job and point it to the existing working directory or paper folder. The skill is designed to resume from its state files, especially:
+
+- `run_state.json`
+- `progress_ledger.json`
+- `review_ledgers.json`
+- `issue_ledger.json`
+- `scorecard.json`
+- `resume_note.md`
+- `final_readiness_report.json`
+
+For a resumed task, tell the agent something like:
+
+```text
+Continue the previous pdf-md-proofreader run for this paper. Do not restart from scratch. Read the existing state files and follow resume_note.md / run_state.json.
+```
+
+The agent should rerun the recovery or status scripts, inspect the next recorded action, and continue from the last verified unit instead of rebuilding the whole job.
+
 ## Important Notes
 
 - The skill does not perform the initial PDF-to-Markdown conversion.
