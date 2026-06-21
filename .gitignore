@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db
+
+# Local proofreading workspaces and generated state.
+work/
+pdf-md-proofread/
+*.tmp
+

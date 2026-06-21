@@ -1,0 +1,4 @@
+interface:
+  display_name: "PDF-MD Proofreader"
+  short_description: "Correct marker Markdown against source PDFs."
+  default_prompt: "Use $pdf-md-proofreader to correct a marker-generated Markdown file against its source PDF."

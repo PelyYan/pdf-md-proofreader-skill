@@ -1,0 +1,96 @@
+# pdf-md-proofreader skill
+
+`pdf-md-proofreader` is an agent skill for proofreading and repairing Markdown papers against an authoritative PDF.
+
+It is **not** a PDF-to-Markdown converter. The expected workflow is:
+
+1. Convert the source PDF to draft Markdown with [`datalab-to/marker`](https://github.com/datalab-to/marker).
+2. Use this skill to compare the draft Markdown against the original PDF.
+3. Produce a final image-free `paper.corrected.md` that preserves formulas, tables, footnotes, references, abstracts, and substantive wording as closely as possible.
+
+## What This Skill Does
+
+This skill is designed for academic papers, especially Chinese and English economics or social-science papers converted from PDF to Markdown.
+
+It focuses on:
+
+- Formula correctness, including equation numbers, subscripts, superscripts, Greek letters, and formula explanation paragraphs.
+- Complex tables, including regression tables, spanner headers, notes, significance stars, standard errors, sample sizes, and fixed-effect rows.
+- Body-text proofreading against the source PDF, including double-column reading-order issues.
+- Footnote reconstruction, with a preference for moving footnote text into a final `## Footnotes` or `## Notes` section before references.
+- Figure handling: remove Markdown image links while preserving figure captions, figure notes, and body references to figures.
+- References, English abstracts/summaries, appendices, and other high-risk paper sections.
+- Durable review ledgers, resumable checkpoints, validation reports, and final readiness checks for long-running proofreading jobs.
+
+## Prerequisite: Convert PDF With Marker
+
+Install and use Marker according to its upstream documentation:
+
+```powershell
+pip install marker-pdf
+marker_single "path/to/paper.pdf" --output_format markdown --output_dir "path/to/output"
+```
+
+Marker also supports batch conversion:
+
+```powershell
+marker "path/to/pdf-folder" --output_format markdown --output_dir "path/to/output-folder"
+```
+
+The generated Markdown is only a draft. This skill assumes the original PDF remains available and treats that PDF as the only authority.
+
+## Repository Layout
+
+```text
+.
+|-- README.md
+|-- pdf-md-proofreader/
+|   |-- SKILL.md
+|   |-- agents/
+|   |-- references/
+|   `-- scripts/
+```
+
+The installable skill folder is `pdf-md-proofreader/`.
+
+`README.md` lives outside the skill folder so the skill package itself stays clean and follows skill packaging conventions.
+
+## Installation
+
+For Codex or another compatible agent runtime, copy or link the skill folder into the user skills directory:
+
+```powershell
+Copy-Item -Recurse -Force ".\pdf-md-proofreader" "$env:USERPROFILE\.codex\skills\pdf-md-proofreader"
+```
+
+For Kimi CLI or other runtimes that read compatible skill folders, install `pdf-md-proofreader/` into the runtime's user-level skills directory.
+
+If your runtime already reads `~/.codex/skills`, maintaining a single copy there may be enough.
+
+## Typical Usage
+
+After Marker creates `paper.md`, ask the agent to use this skill with both files:
+
+```text
+Use pdf-md-proofreader to check paper.md against paper.pdf and produce paper.corrected.md. Do not include images.
+```
+
+The skill expects the agent to:
+
+- Render PDF pages as evidence.
+- Build formula, table, figure, footnote, reading-order, issue, progress, and scorecard ledgers.
+- Correct the Markdown only after checking the PDF.
+- Run the final readiness command before delivery.
+- Deliver only `paper.corrected.md` unless supporting files are requested.
+
+## Important Notes
+
+- The skill does not perform the initial PDF-to-Markdown conversion.
+- It does not recreate images. Image links are removed, but captions and figure references are preserved.
+- Complex economics tables often require HTML tables rather than pipe Markdown tables.
+- Two-column PDFs require column-aware reading-order reconstruction and visual verification.
+- Long jobs are resumable through the bundled state files and recovery scripts.
+
+## Marker Reference
+
+Marker is maintained at [`datalab-to/marker`](https://github.com/datalab-to/marker). Its README describes installation with `pip install marker-pdf` and CLI usage such as `marker_single /path/to/file.pdf`.

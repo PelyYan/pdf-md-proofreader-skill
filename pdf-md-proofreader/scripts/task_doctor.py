@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import check_run_state
+from _atomic_io import atomic_write_json, atomic_write_text
+
+
+REPORT_VERSION = "1.0"
+PROTOCOL_VERSION = "2026-06-recovery"
+CIRCLED_FOOTNOTE_RE = re.compile("[①②③④⑤⑥⑦⑧⑨⑩]")
+FOOTNOTE_MARKER_RE = re.compile(r"<sup>\s*([0-9A-Za-z*]+)\s*</sup>|\[\^([^\]]+)\]")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return {"_read_error": str(exc), "_path": str(path)}
+
+
+def resolve_md(workdir: Path, run_state: dict[str, Any], explicit: Path | None) -> Path | None:
+    if explicit:
+        return explicit if explicit.exists() else None
+    candidate = str(run_state.get("corrected_md") or "").strip()
+    if candidate and Path(candidate).exists():
+        return Path(candidate)
+    matches = sorted(workdir.glob("*.corrected.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return matches[0] if matches else None
+
+
+def resolve_pdf(run_state: dict[str, Any], explicit: Path | None) -> Path | None:
+    if explicit:
+        return explicit if explicit.exists() else None
+    candidate = str(run_state.get("pdf") or "").strip()
+    if candidate and Path(candidate).exists():
+        return Path(candidate)
+    return None
+
+
+def run_encoding_guard(workdir: Path) -> dict[str, Any]:
+    cmd = [
+        sys.executable,
+        str(SCRIPT_DIR / "encoding_guard.py"),
+        "--workdir",
+        str(workdir),
+        "--no-state-update",
+    ]
+    proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    report = read_json_if_exists(workdir / "encoding_guard_report.json")
+    return {
+        "exit_code": proc.returncode,
+        "stdout": proc.stdout.splitlines(),
+        "stderr": proc.stderr.splitlines(),
+        "report": report,
+    }
+
+
+def markers_in_text(text: str) -> list[str]:
+    return [(match.group(1) or match.group(2) or "").strip() for match in FOOTNOTE_MARKER_RE.finditer(text)]
+
+
+def table_count(text: str) -> int:
+    pipe_blocks = 0
+    in_pipe = False
+    for line in text.splitlines():
+        is_pipe = line.strip().startswith("|") and line.strip().endswith("|")
+        if is_pipe and not in_pipe:
+            pipe_blocks += 1
+        in_pipe = is_pipe
+    return pipe_blocks + len(re.findall(r"<table\b.*?</table\s*>", text, re.I | re.S))
+
+
+def formula_count(text: str) -> int:
+    return len(re.findall(r"\$\$(.*?)\$\$", text, re.S))
+
+
+def diagnose(
+    workdir: Path,
+    run_state: dict[str, Any],
+    progress: dict[str, Any],
+    issue_ledger: dict[str, Any],
+    scorecard: dict[str, Any],
+    ledger: dict[str, Any] | None,
+    md_path: Path | None,
+    pdf_path: Path | None,
+    encoding_result: dict[str, Any],
+) -> dict[str, Any]:
+    blockers: list[str] = []
+    warnings: list[str] = []
+    phase = "clean_continue"
+    next_action = "Follow run_state.json next_action."
+    next_command: dict[str, Any] = {"kind": "check_run_state", "script": "scripts/check_run_state.py"}
+
+    if pdf_path is None:
+        blockers.append("source PDF is missing or not resolvable")
+    if md_path is None:
+        blockers.append("corrected Markdown is missing or not resolvable")
+    if ledger is None:
+        blockers.append("review_ledgers.json is missing or unreadable")
+
+    encoding_report = encoding_result.get("report")
+    if isinstance(encoding_report, dict) and encoding_report.get("blockers"):
+        phase = "encoding_recovery"
+        blockers.extend(str(item) for item in encoding_report.get("blockers", []))
+        next_action = "Fix encoding_guard.py blockers before editing Markdown, ledgers, or scorecard."
+        next_command = {"kind": "encoding_recovery", "script": "scripts/encoding_guard.py"}
+        return {
+            "phase": phase,
+            "blockers": blockers,
+            "warnings": warnings,
+            "next_action": next_action,
+            "next_command": next_command,
+        }
+
+    text = ""
+    if md_path is not None:
+        try:
+            text = md_path.read_text(encoding="utf-8-sig")
+        except Exception as exc:
+            blockers.append(f"corrected Markdown cannot be read as UTF-8: {exc}")
+            phase = "encoding_recovery"
+
+    if text and ledger is not None:
+        markers = markers_in_text(text)
+        footnotes = ledger.get("footnote_ledger") or []
+        circled = CIRCLED_FOOTNOTE_RE.findall(text)
+        if markers and not footnotes:
+            phase = "footnote_recovery"
+            blockers.append("footnote markers exist in corrected Markdown, but footnote_ledger is empty")
+        if circled and markers:
+            phase = "footnote_recovery"
+            blockers.append("mixed circled footnote markers and normalized Markdown footnote markers remain")
+        if phase == "footnote_recovery":
+            next_action = "Run a footnote transaction: scan markers, build a plan, rebuild Footnotes section and footnote_ledger together."
+            next_command = {"kind": "footnote_recovery", "script": "scripts/reconcile_review_ledgers.py"}
+            return {
+                "phase": phase,
+                "blockers": blockers,
+                "warnings": warnings,
+                "next_action": next_action,
+                "next_command": next_command,
+            }
+
+        tables = ledger.get("table_ledger") or []
+        formulas = ledger.get("formula_ledger") or []
+        figures = ledger.get("figure_ledger") or []
+        reading = ledger.get("reading_order_ledger") or []
+        table_total = table_count(text)
+        formula_total = formula_count(text)
+        needs_reconcile = False
+        if table_total and len(tables) < table_total:
+            warnings.append(f"table_ledger has {len(tables)} entries but Markdown has {table_total} table blocks")
+            needs_reconcile = True
+        if formula_total and len(formulas) < formula_total:
+            warnings.append(f"formula_ledger has {len(formulas)} entries but Markdown has {formula_total} display formulas")
+            needs_reconcile = True
+        for entry in tables:
+            if not isinstance(entry, dict):
+                continue
+            if not entry.get("md_start_line") or not entry.get("md_end_line"):
+                warnings.append(f"{entry.get('id', '<table>')}: missing table Markdown line range")
+                needs_reconcile = True
+        for entry in formulas:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("explanation_verified") is True and not str(entry.get("explanation_md_line_range") or "").strip():
+                warnings.append(f"{entry.get('id', '<formula>')}: explanation verified but explanation_md_line_range is blank")
+                needs_reconcile = True
+        for entry in figures:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("image_link") and entry.get("removed_from_final") is not True and entry.get("image_link") not in text:
+                warnings.append(f"{entry.get('id', '<figure>')}: image link removed from Markdown but ledger removed_from_final is not true")
+                needs_reconcile = True
+        for entry in reading:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("requires_visual_verification") and not entry.get("rendered_page_image"):
+                warnings.append(f"reading-order page {entry.get('page')}: requires verification but lacks rendered_page_image")
+                needs_reconcile = True
+        if needs_reconcile:
+            phase = "ledger_reconciliation"
+            next_action = "Run reconcile_review_ledgers.py to rebind final Markdown line ranges, then visually verify affected entries."
+            next_command = {"kind": "ledger_reconciliation", "script": "scripts/reconcile_review_ledgers.py"}
+            return {
+                "phase": phase,
+                "blockers": blockers,
+                "warnings": warnings,
+                "next_action": next_action,
+                "next_command": next_command,
+            }
+
+    final_readiness = read_json_if_exists(workdir / "final_readiness_report.json")
+    units = progress.get("units", [])
+    summary = check_run_state.unit_status_summary(units if isinstance(units, list) else [])
+    state_ready, ready_reasons = check_run_state.can_mark_ready(run_state, summary, issue_ledger, scorecard)
+    if (
+        isinstance(final_readiness, dict)
+        and final_readiness.get("verdict") == "READY"
+        and run_state.get("delivery_status") == "ready"
+        and state_ready
+    ):
+        phase = "ready"
+        next_action = "Report that final_readiness_check.py is READY and deliver the corrected Markdown."
+        next_command = {"kind": "deliver", "report": "final_readiness_report.json"}
+    else:
+        if isinstance(final_readiness, dict) and final_readiness.get("verdict") == "READY":
+            warnings.append("Ignoring stale READY final_readiness_report.json because current run_state/progress/scorecard is not delivery-ready.")
+            warnings.extend(f"ready blocker: {reason}" for reason in ready_reasons)
+        if summary["blocked_units"]:
+            phase = "blocked"
+            next_action = f"Resolve blocked unit {check_run_state.unit_label(summary['blocked_units'][0])} or report it to the user."
+            next_command = {"kind": "blocked_unit_review", "unit_id": summary["blocked_units"][0].get("unit_id")}
+        elif summary["open_units"]:
+            next_unit = check_run_state.choose_next_unit(summary["open_units"])
+            phase = f"{next_unit.get('type', 'unit')}_verification" if next_unit else "clean_continue"
+            next_action = f"Continue atomic unit {check_run_state.unit_label(next_unit)}."
+            next_command = {"kind": "verify_unit", "unit_id": next_unit.get("unit_id") if next_unit else None}
+        elif check_run_state.unresolved_p0_p1(issue_ledger):
+            issue = check_run_state.unresolved_p0_p1(issue_ledger)[0]
+            phase = "issue_resolution"
+            next_action = f"Resolve unresolved {issue.get('severity')} issue {issue.get('id', '<unknown>')}."
+            next_command = {"kind": "resolve_issue", "issue_id": issue.get("id")}
+        elif not check_run_state.scorecard_passes(scorecard):
+            phase = "scoring"
+            next_action = "Complete scorecard hard gates and category awards."
+            next_command = {"kind": "scorecard_repair", "file": "scorecard.json"}
+        else:
+            phase = "validation_repair"
+            next_action = "Run final_readiness_check.py; if it fails, use run_validation_round.py and repair blockers."
+            next_command = {"kind": "validation", "script": "scripts/final_readiness_check.py"}
+
+    return {
+        "phase": phase,
+        "blockers": blockers,
+        "warnings": warnings,
+        "next_action": next_action,
+        "next_command": next_command,
+    }
+
+
+def required_references_for_phase(phase: str) -> list[str]:
+    refs = ["references/resumable-workflow.md", "references/recovery-protocol.md"]
+    if "footnote" in phase:
+        refs.append("references/footnote-and-linear-assembly.md")
+    if "table" in phase or "ledger" in phase:
+        refs.append("references/table-format-standards.md")
+    if "reading" in phase:
+        refs.append("references/two-column-workflow.md")
+    return refs
+
+
+def update_run_state(workdir: Path, run_state: dict[str, Any], diagnosis: dict[str, Any], pdf: Path | None, md: Path | None) -> dict[str, Any]:
+    phase = diagnosis["phase"]
+    run_state["skill_name"] = "pdf-md-proofreader"
+    run_state["skill_protocol_version"] = PROTOCOL_VERSION
+    run_state["required_skill_reload"] = True
+    run_state["required_references"] = required_references_for_phase(phase)
+    run_state["resume_entrypoint"] = "scripts/task_doctor.py"
+    run_state["current_phase"] = phase
+    run_state["delivery_status"] = "ready" if phase == "ready" else "not_ready"
+    run_state["next_action"] = diagnosis["next_action"]
+    run_state["next_command"] = diagnosis["next_command"]
+    run_state["doctor_blockers"] = diagnosis["blockers"]
+    run_state["doctor_warnings"] = diagnosis["warnings"]
+    if pdf is not None:
+        run_state["pdf"] = str(pdf)
+    if md is not None:
+        run_state["corrected_md"] = str(md)
+    run_state["last_checkpoint_at"] = utc_now()
+    atomic_write_json(workdir / "run_state.json", run_state)
+    return run_state
+
+
+def write_summary(path: Path, report: dict[str, Any]) -> None:
+    lines = [
+        "# Task Doctor Summary",
+        "",
+        "STOP. This is a cold-start resume checkpoint for pdf-md-proofreader.",
+        "",
+        "- Re-read SKILL.md before editing any file.",
+        "- Re-read the required references listed below.",
+        "- Follow next_command only; do not infer progress from chat history.",
+        "",
+        f"- Verdict phase: `{report['phase']}`",
+        f"- Workdir: `{report['workdir']}`",
+        f"- PDF: `{report.get('pdf') or ''}`",
+        f"- Markdown: `{report.get('md') or ''}`",
+        f"- Blockers: `{len(report['blockers'])}`",
+        f"- Warnings: `{len(report['warnings'])}`",
+        "",
+        "## Required References",
+        "",
+    ]
+    for ref in report["required_references"]:
+        lines.append(f"- `{ref}`")
+    lines.extend(["", "## Next Action", "", report["next_action"], ""])
+    lines.extend(["## Next Command", "", f"```json\n{json.dumps(report['next_command'], ensure_ascii=False, indent=2)}\n```", ""])
+    if report["blockers"]:
+        lines.extend(["## Blockers", ""])
+        for blocker in report["blockers"]:
+            lines.append(f"- {blocker}")
+        lines.append("")
+    if report["warnings"]:
+        lines.extend(["## Warnings", ""])
+        for warning in report["warnings"][:100]:
+            lines.append(f"- {warning}")
+        lines.append("")
+    atomic_write_text(path, "\n".join(lines) + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Diagnose a resumable PDF-MD proofreading run and produce the next safe action.")
+    parser.add_argument("--workdir", required=True, type=Path)
+    parser.add_argument("--pdf", type=Path)
+    parser.add_argument("--md", type=Path)
+    parser.add_argument("--strict-exit", action="store_true")
+    args = parser.parse_args()
+
+    workdir = args.workdir.resolve()
+    run_state, progress, issue_ledger, scorecard = check_run_state.load_state(workdir)
+    pdf_path = resolve_pdf(run_state, args.pdf)
+    md_path = resolve_md(workdir, run_state, args.md)
+    ledger = read_json_if_exists(workdir / "review_ledgers.json")
+    if ledger is not None and "_read_error" in ledger:
+        ledger = None
+    encoding_result = run_encoding_guard(workdir)
+    diagnosis = diagnose(
+        workdir,
+        run_state,
+        progress,
+        issue_ledger,
+        scorecard,
+        ledger,
+        md_path,
+        pdf_path,
+        encoding_result,
+    )
+    run_state = update_run_state(workdir, run_state, diagnosis, pdf_path, md_path)
+    required_refs = required_references_for_phase(diagnosis["phase"])
+    report = {
+        "version": REPORT_VERSION,
+        "generated_at": utc_now(),
+        "workdir": str(workdir),
+        "pdf": str(pdf_path) if pdf_path else "",
+        "md": str(md_path) if md_path else "",
+        "phase": diagnosis["phase"],
+        "delivery_status": run_state.get("delivery_status"),
+        "blockers": diagnosis["blockers"],
+        "warnings": diagnosis["warnings"],
+        "next_action": diagnosis["next_action"],
+        "next_command": diagnosis["next_command"],
+        "required_skill_reload": True,
+        "required_references": required_refs,
+        "encoding_guard": encoding_result,
+    }
+    atomic_write_json(workdir / "task_doctor_report.json", report)
+    write_summary(workdir / "task_doctor_summary.md", report)
+    check_run_state.write_resume_note(
+        workdir,
+        run_state,
+        check_run_state.unit_status_summary(progress.get("units", []) if isinstance(progress.get("units"), list) else []),
+        issue_ledger,
+        scorecard,
+    )
+    print(f"Phase: {report['phase']}")
+    print(f"Next action: {report['next_action']}")
+    print(f"Summary: {workdir / 'task_doctor_summary.md'}")
+    if report["blockers"]:
+        print("Blockers:")
+        for blocker in report["blockers"]:
+            print(f"- {blocker}")
+    return 1 if report["blockers"] and args.strict_exit else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
