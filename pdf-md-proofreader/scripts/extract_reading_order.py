@@ -2,11 +2,44 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from pathlib import Path
 from statistics import median
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from _atomic_io import atomic_write_json, atomic_write_text
+
+PROTECTED_CAPITALIZED_HYPHEN_RIGHT = {
+    "AI",
+    "American",
+    "Canada",
+    "China",
+    "Chinese",
+    "DID",
+    "EU",
+    "European",
+    "France",
+    "Germany",
+    "India",
+    "Italy",
+    "IV",
+    "Japan",
+    "Kingdom",
+    "Korea",
+    "Mexico",
+    "OECD",
+    "OLS",
+    "Russia",
+    "States",
+    "UK",
+    "US",
+    "USA",
+    "United",
+}
 
 
 def require_module(name: str):
@@ -21,6 +54,8 @@ def join_linebreak_hyphen(match: re.Match[str]) -> str:
     if left.isupper() or right.isupper():
         return f"{left}-{right}"
     if left[-1].islower() and right[0].isupper():
+        if right in PROTECTED_CAPITALIZED_HYPHEN_RIGHT:
+            return f"{left}-{right}"
         right = right[0].lower() + right[1:]
     return left + right
 
@@ -41,7 +76,12 @@ def parse_pages(spec: str, page_count: int) -> list[int]:
                 raise SystemExit(f"Invalid page range {part!r}: start is greater than end.")
             pages.update(range(start, end + 1))
         else:
-            pages.add(int(part))
+            try:
+                pages.add(int(part))
+            except ValueError as exc:
+                raise SystemExit(
+                    f"Invalid --pages item {part!r}. Use examples like 'all', '1', '1-3', or '1,4,7-9'."
+                ) from exc
     bad = [p for p in pages if p < 1 or p > page_count]
     if bad:
         raise SystemExit(f"Page numbers out of range 1..{page_count}: {bad}")
@@ -112,13 +152,121 @@ def detect_layout(blocks: list[dict[str, Any]], page_width: float) -> dict[str, 
     return {"layout": "single-column-candidate", "gutter_x": mid, "confidence": "medium"}
 
 
-def order_blocks(blocks: list[dict[str, Any]], page_width: float, gutter_x: float) -> tuple[list[dict[str, Any]], list[str]]:
+def word_line_clusters(page: Any, header_margin: float, footer_margin: float) -> list[dict[str, Any]]:
+    try:
+        words = page.get_text("words")
+    except Exception:
+        return []
+    body_words = []
+    for item in words:
+        if len(item) < 5:
+            continue
+        x0, y0, x1, y1, word = item[:5]
+        if y1 <= header_margin or y0 >= page.rect.height - footer_margin:
+            continue
+        if not str(word).strip():
+            continue
+        body_words.append((float(x0), float(y0), float(x1), float(y1), str(word)))
+    if not body_words:
+        return []
+
+    y_tol = max(page.rect.height * 0.0035, 2.5)
+    lines: list[dict[str, Any]] = []
+    for word in sorted(body_words, key=lambda item: (((item[1] + item[3]) / 2), item[0])):
+        x0, y0, x1, y1, text = word
+        y_center = (y0 + y1) / 2
+        target = None
+        for line in reversed(lines[-5:]):
+            if abs(float(line["y_center"]) - y_center) <= y_tol:
+                target = line
+                break
+        if target is None:
+            target = {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "y_center": y_center, "words": []}
+            lines.append(target)
+        target["x0"] = min(float(target["x0"]), x0)
+        target["y0"] = min(float(target["y0"]), y0)
+        target["x1"] = max(float(target["x1"]), x1)
+        target["y1"] = max(float(target["y1"]), y1)
+        target["words"].append(text)
+        target.setdefault("items", []).append((x0, y0, x1, y1, text))
+
+    split_gap = max(float(page.rect.width) * 0.10, 45.0)
+    segments: list[dict[str, Any]] = []
+    for line in lines:
+        current: list[tuple[float, float, float, float, str]] = []
+        previous_x1: float | None = None
+        for item in sorted(line.get("items", []), key=lambda value: value[0]):
+            if previous_x1 is not None and item[0] - previous_x1 > split_gap and len(current) >= 2:
+                xs0, ys0, xs1, ys1, words = zip(*current)
+                segments.append(
+                    {
+                        "x0": min(xs0),
+                        "y0": min(ys0),
+                        "x1": max(xs1),
+                        "y1": max(ys1),
+                        "y_center": sum((y0 + y1) / 2 for _x0, y0, _x1, y1, _word in current) / len(current),
+                        "words": list(words),
+                    }
+                )
+                current = []
+            current.append(item)
+            previous_x1 = item[2]
+        if len(current) >= 2:
+            xs0, ys0, xs1, ys1, words = zip(*current)
+            segments.append(
+                {
+                    "x0": min(xs0),
+                    "y0": min(ys0),
+                    "x1": max(xs1),
+                    "y1": max(ys1),
+                    "y_center": sum((y0 + y1) / 2 for _x0, y0, _x1, y1, _word in current) / len(current),
+                    "words": list(words),
+                }
+            )
+    return segments
+
+
+def word_level_layout_hint(page: Any, header_margin: float, footer_margin: float) -> tuple[dict[str, Any] | None, list[str]]:
+    lines = word_line_clusters(page, header_margin, footer_margin)
+    if len(lines) < 8:
+        return None, []
+    page_width = float(page.rect.width)
+    mid = page_width / 2
+    gutter_pad = max(page_width * 0.035, 18.0)
+    left_lines = [line for line in lines if float(line["x1"]) < mid - gutter_pad]
+    right_lines = [line for line in lines if float(line["x0"]) > mid + gutter_pad]
+    wide_lines = [line for line in lines if float(line["x0"]) < mid - gutter_pad and float(line["x1"]) > mid + gutter_pad]
+    narrow_lines = left_lines + right_lines
+    if len(left_lines) >= 3 and len(right_lines) >= 3 and len(wide_lines) <= max(3, int(len(narrow_lines) * 0.45)):
+        return (
+            {"layout": "two-column-candidate", "gutter_x": mid, "confidence": "low-word-fallback"},
+            ["word-level coordinates suggest two columns although text blocks may be merged; visual verification required"],
+        )
+    if len(left_lines) >= 2 and len(right_lines) >= 2 and wide_lines:
+        return (
+            {"layout": "mixed-layout-candidate", "gutter_x": mid, "confidence": "low-word-fallback"},
+            ["word-level coordinates suggest mixed single/two-column layout; visual verification required"],
+        )
+    return None, []
+
+
+def order_blocks(
+    blocks: list[dict[str, Any]],
+    page_width: float,
+    gutter_x: float,
+    layout_name: str = "",
+) -> tuple[list[dict[str, Any]], list[str]]:
     body = [b for b in blocks if b["region"] == "body"]
     risks: list[str] = []
     if not body:
         return [], ["no body text blocks detected"]
 
+    key = lambda b: (b["y0"], b["x0"])
+    if not any(token in layout_name for token in ["two-column", "multi-column", "mixed"]):
+        return sorted(body, key=key), risks
+
     cross_width = page_width * 0.62
+    gutter_margin = max(page_width * 0.035, 18.0)
     top_threshold = min(b["y0"] for b in body) + 120
     bottom_threshold = max(b["y1"] for b in body) - 120
 
@@ -128,7 +276,11 @@ def order_blocks(blocks: list[dict[str, Any]], page_width: float, gutter_x: floa
     right = []
     middle_cross = []
     for block in body:
-        is_cross = block["width"] >= cross_width or (block["x0"] < gutter_x < block["x1"])
+        left_coverage = max(0.0, gutter_x - float(block["x0"]))
+        right_coverage = max(0.0, float(block["x1"]) - gutter_x)
+        crosses_gutter = float(block["x0"]) < gutter_x - gutter_margin and float(block["x1"]) > gutter_x + gutter_margin
+        balanced_cross = min(left_coverage, right_coverage) >= gutter_margin
+        is_cross = crosses_gutter and (balanced_cross or block["width"] >= cross_width)
         if is_cross and block["y0"] <= top_threshold:
             top_cross.append(block)
         elif is_cross and block["y1"] >= bottom_threshold:
@@ -145,7 +297,6 @@ def order_blocks(blocks: list[dict[str, Any]], page_width: float, gutter_x: floa
     if bottom_cross:
         risks.append("bottom cross-column blocks detected; visually inspect footnotes/captions")
 
-    key = lambda b: (b["y0"], b["x0"])
     ordered = (
         sorted(top_cross, key=key)
         + sorted(left, key=key)
@@ -240,7 +391,11 @@ def main() -> None:
             page = doc[page_no - 1]
             blocks = page_blocks(page, args.header_margin, args.footer_margin)
             layout = detect_layout(blocks, page.rect.width)
-            ordered, risks = order_blocks(blocks, page.rect.width, layout["gutter_x"])
+            word_layout, word_risks = word_level_layout_hint(page, args.header_margin, args.footer_margin)
+            if word_layout and layout.get("layout") in {"single-or-sparse", "single-column-candidate"}:
+                layout = word_layout
+            ordered, risks = order_blocks(blocks, page.rect.width, layout["gutter_x"], str(layout.get("layout", "")))
+            risks.extend(word_risks)
             for block in ordered:
                 block["risks"] = classify_block_risks(block)
             if layout["layout"] == "two-column-candidate":

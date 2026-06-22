@@ -28,6 +28,8 @@ ARTIFICIAL_HYPHEN_WORDS = [
     "signifi-cant",
     "differ-ential",
     "ex-perience",
+    "disproportion-ately",
+    "contempo-rary",
 ]
 
 CHINESE_PLACEHOLDER_PATTERNS = [
@@ -50,10 +52,10 @@ CHINESE_PLACEHOLDER_PATTERNS = [
 SOURCE_ANOMALY_PATTERNS = [
     re.compile(r"\bFigure\s+\)", re.I),
     re.compile(r"\bFig\.\s+\)", re.I),
-    re.compile(r"\bFigures?\s+and\b", re.I),
+    re.compile(r"\bFigures?\s+and\s*$", re.I),
     re.compile(r"\bFigures\s+and\s+(?:focus|show|display|report)\b", re.I),
     re.compile(r"\b(?:in|from|provided in|shown in|reported in|Appendix)\s+Table\.", re.I),
-    re.compile(r"\b(?:Appendix\s+)?Tables\s+-\b", re.I),
+    re.compile(r"\b(?:Appendix\s+)?Tables\s*[-\u2013\u2014]\s*", re.I),
 ]
 
 TABLE_NOTE_RE = re.compile(
@@ -64,6 +66,16 @@ FIGURE_LABEL_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(?:fig(?:ure)?\.?|fig|figure|\u56fe)\s*"
     r"[A-Za-z]?\d+(?:\.\d+)?(?:\s*[\-\u2013\u2014]\s*[A-Za-z]?\d+(?:\.\d+)?)?"
     r"(?:\s*[\.:]\s*|\s+|$)",
+    re.I,
+)
+OBJECT_OR_CAPTION_START_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?\s*(?:"
+    r"(?:fig(?:ure)?\.?|fig|figure|table|tab\.?|appendix\s+(?:fig(?:ure)?\.?|table))\s+"
+    r"(?:[A-Z]?\d+(?:\.\d+)?|[IVXLCDM]+)\b"
+    r"|(?:notes?|note|source|sources)\s*[\.:]"
+    r"|</?(?:table|thead|tbody|tfoot|tr|td|th|caption)\b"
+    r"|\|"
+    r")",
     re.I,
 )
 
@@ -106,6 +118,10 @@ def iter_pipe_tables(text: str) -> list[tuple[int, int, list[str]]]:
 
 def is_separator(line: str) -> bool:
     return bool(re.fullmatch(r"\s*\|[\s:\-|]+\|\s*", line))
+
+
+def pipe_separator_count(line: str) -> int:
+    return max(0, re.sub(r"\\\|", "", line).count("|") - 1)
 
 
 def normalize_inline(value: str) -> str:
@@ -227,15 +243,39 @@ def ocr_compare_tokens(value: str) -> list[str]:
     return re.findall(r"[A-Za-z0-9]+", clean)
 
 
+def numeric_value(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", stripped):
+            return float(stripped)
+    return None
+
+
 def validate_pdf_backed_ocr_confusions(text: str, page_texts: list[str], failures: list[str]) -> None:
     if not page_texts:
         return
     pdf_compare = " ".join(token.lower() for token in ocr_compare_tokens(" ".join(page_texts)))
-    if not re.search(r"\bai\b", pdf_compare):
-        return
 
     bad_to_expected = {"Al": "AI", "A1": "AI"}
-    whitelist_neighbors = {"alvarez", "algorithm", "alton", "aluminium", "aluminum", "algebra", "alignment"}
+    pdf_has_expected_ai = bool(re.search(r"\bai\b", pdf_compare))
+    pdf_has_suspicious_ai_tokens = any(re.search(rf"\b{re.escape(token.lower())}\b", pdf_compare) for token in bad_to_expected)
+    if not pdf_has_expected_ai and not pdf_has_suspicious_ai_tokens:
+        return
+
+    whitelist_neighbors = {
+        "algebra",
+        "algorithm",
+        "alignment",
+        "aluminium",
+        "aluminum",
+        "alton",
+        "alvarez",
+        "et",
+    }
     for line_no, line in enumerate(text.splitlines(), 1):
         high_risk_context = (
             line_no <= 80
@@ -252,6 +292,10 @@ def validate_pdf_backed_ocr_confusions(text: str, page_texts: list[str], failure
         for idx, token in enumerate(tokens):
             if token not in bad_to_expected:
                 continue
+            if token == "Al" and idx + 1 < len(tokens) and re.fullmatch(r"(?:19|20)\d{2}", tokens[idx + 1]):
+                continue
+            if token == "Al" and idx > 0 and tokens[idx - 1].lower() == "et":
+                continue
             lowered_neighbors = {t.lower() for t in tokens[max(0, idx - 2) : min(len(tokens), idx + 3)]}
             if lowered_neighbors & whitelist_neighbors:
                 continue
@@ -264,9 +308,14 @@ def validate_pdf_backed_ocr_confusions(text: str, page_texts: list[str], failure
                 continue
             phrase = " ".join(t.lower() for t in phrase_tokens)
             original_phrase = " ".join(t.lower() for t in tokens[start:end])
-            if phrase in pdf_compare and original_phrase not in pdf_compare:
+            if pdf_has_expected_ai and phrase in pdf_compare and original_phrase not in pdf_compare:
                 failures.append(
                     f"Likely OCR confusion at final MD line {line_no}: {token!r} should be checked against PDF token 'AI'."
+                )
+                break
+            if not pdf_has_expected_ai and pdf_has_suspicious_ai_tokens and original_phrase in pdf_compare:
+                failures.append(
+                    f"Possible PDF-text-layer OCR confusion at final MD line {line_no}: {token!r} appears in a high-risk context; visually check whether the source PDF shows 'AI'."
                 )
                 break
 
@@ -276,7 +325,52 @@ def has_unresolved_chinese_placeholder(text: str) -> bool:
 
 
 def strip_fenced_code_blocks(text: str) -> str:
-    return re.sub(r"```.*?```|~~~.*?~~~", " ", text, flags=re.S)
+    lines: list[str] = []
+    in_fence = False
+    fence_marker = ""
+    for line in text.splitlines():
+        fence_match = re.match(r"\s*(```+|~~~+)", line)
+        if fence_match:
+            marker_type = fence_match.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker_type
+            elif marker_type == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            lines.append("")
+            continue
+        lines.append("" if in_fence else line)
+    return "\n".join(lines)
+
+
+def strip_inline_code_spans(text: str) -> str:
+    return re.sub(r"`+[^`\n]*`+", lambda match: " " * len(match.group(0)), text)
+
+
+def strip_markdown_code(text: str) -> str:
+    return strip_inline_code_spans(strip_fenced_code_blocks(text))
+
+
+def count_display_math_fences_outside_code(text: str) -> int:
+    count = 0
+    in_fence = False
+    fence_marker = ""
+    for line in text.splitlines():
+        fence_match = re.match(r"\s*(```+|~~~+)", line)
+        if fence_match:
+            marker = fence_match.group(1)
+            marker_type = marker[0]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker_type
+            elif marker_type == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            continue
+        if not in_fence:
+            count += strip_inline_code_spans(line).count("$$")
+    return count
 
 
 def heading_line_numbers(text: str, pattern: re.Pattern[str]) -> list[int]:
@@ -350,10 +444,14 @@ def read_json(path: Path | None, label: str, failures: list[str]) -> dict[str, A
         failures.append(f"Missing required {label}: {path}")
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         failures.append(f"Cannot parse {label} JSON at {path}: {exc}")
         return None
+    if not isinstance(data, dict):
+        failures.append(f"{label} JSON at {path} must be an object, not {type(data).__name__}.")
+        return None
+    return data
 
 
 BLANK_EVIDENCE_VALUES = {"", "none", "null", "n/a", "na", "unknown", "various", "tbd", "todo"}
@@ -399,18 +497,27 @@ def parse_page_numbers(value: Any) -> set[int]:
         return pages
 
     raw = str(value).strip()
-    range_match = re.fullmatch(r"(?:p+\.?\s*)?(\d+)\s*[-\u2013\u2014~]\s*(\d+)", raw, re.I)
-    if range_match:
-        start, end = sorted((int(range_match.group(1)), int(range_match.group(2))))
-        return set(range(start, end + 1))
-
-    if re.fullmatch(r"(?:p+\.?\s*)?\d+", raw, re.I):
-        return {int(re.search(r"\d+", raw).group(0))}  # type: ignore[union-attr]
-
-    pages = {int(item) for item in re.findall(r"\b\d+\b", raw)}
-    if len(pages) == 2 and re.search(r"[-\u2013\u2014~]", raw):
-        start, end = sorted(pages)
-        return set(range(start, end + 1))
+    pages: set[int] = set()
+    parts = [part.strip() for part in re.split(r"[,，;；]", raw) if part.strip()]
+    if not parts:
+        parts = [raw]
+    for part in parts:
+        range_match = re.fullmatch(
+            r"(?:p+\.?\s*)?(\d+)\s*[-\u2013\u2014\u2212~\uff5e]\s*(?:p+\.?\s*)?(\d+)",
+            part,
+            re.I,
+        )
+        if range_match:
+            start, end = sorted((int(range_match.group(1)), int(range_match.group(2))))
+            pages.update(range(start, end + 1))
+            continue
+        if re.fullmatch(r"(?:p+\.?\s*)?\d+", part, re.I):
+            match = re.search(r"\d+", part)
+            if match:
+                pages.add(int(match.group(0)))
+            continue
+        for item in re.findall(r"\b\d+\b", part):
+            pages.add(int(item))
     return pages
 
 
@@ -613,12 +720,18 @@ def significance_note_has_bad_stars(note_text: str) -> bool:
     return False
 
 
-def validate_caption_note_artifacts(text: str, failures: list[str], warnings: list[str]) -> None:
+def validate_caption_note_artifacts(
+    text: str,
+    failures: list[str],
+    warnings: list[str],
+    documented_anomalies: list[dict[str, Any]] | None = None,
+) -> None:
+    documented_anomalies = documented_anomalies or []
     for line_no, line in enumerate(text.splitlines(), 1):
         clean = strip_inline_markup(line)
         if not clean:
             continue
-        if re.search(r"\(\d+\)\.0\),", clean):
+        if re.search(r"\(\d+\)\.0\),", clean) and not anomaly_is_documented(line_no, clean, documented_anomalies):
             failures.append(
                 f"Likely duplicated or truncated enumerated caption/note artifact at line {line_no}."
             )
@@ -638,13 +751,69 @@ def validate_caption_note_artifacts(text: str, failures: list[str], warnings: li
             )
 
 
+def uppercase_letter_ratio(text: str) -> float:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return 0.0
+    return sum(1 for ch in letters if ch.isupper()) / len(letters)
+
+
+def looks_like_interrupting_object_line(line: str, after_object: bool = False) -> bool:
+    clean = strip_inline_markup(line).strip()
+    if not clean:
+        return True
+    if OBJECT_OR_CAPTION_START_RE.match(clean):
+        return True
+    if line_looks_like_table_note(clean):
+        return True
+    if after_object and not re.match(r"^[a-z]", clean):
+        return True
+    if after_object and uppercase_letter_ratio(clean) >= 0.55:
+        return True
+    return False
+
+
+def find_hyphenation_assembly_failures(text: str) -> list[str]:
+    failures: list[str] = []
+    lines = text.splitlines()
+    seen: set[tuple[int, int]] = set()
+    for idx, line in enumerate(lines):
+        clean = strip_inline_markup(line).rstrip()
+        match = re.search(r"\b([A-Za-z]{2,})-\s*$", clean)
+        if not match:
+            continue
+        prefix = match.group(1)
+        saw_object = False
+        for next_idx in range(idx + 1, min(len(lines), idx + 20)):
+            next_clean = strip_inline_markup(lines[next_idx]).strip()
+            if looks_like_interrupting_object_line(next_clean, after_object=saw_object):
+                if next_clean and OBJECT_OR_CAPTION_START_RE.match(next_clean):
+                    saw_object = True
+                continue
+            continuation = re.match(r"^([a-z][A-Za-z]{1,})\b", next_clean)
+            if continuation:
+                pair = (idx + 1, next_idx + 1)
+                if pair not in seen:
+                    seen.add(pair)
+                    failures.append(
+                        "Likely broken line-break hyphenation or linear-assembly interruption "
+                        f"from line {idx + 1} to line {next_idx + 1}: "
+                        f"'{prefix}-' continues as '{continuation.group(1)}' "
+                        "after intervening content. Merge or restore the word exactly as shown in the PDF "
+                        "and verify nearby figure/table/caption placement."
+                    )
+                break
+            break
+    return failures
+
+
 def should_skip_footnote_layout_line(line_no: int, line: str, table_ranges: list[tuple[int, int]]) -> bool:
     if line_in_ranges(line_no, table_ranges):
         return True
     if line_looks_like_table_note(line):
         return True
     if line_after_table(line_no, table_ranges) and re.match(
-        r"\s*(?:<p[^>]*>\s*)?(?:<sup>\s*[0-9A-Za-z*]+\s*</sup>|\[\^[^\]]+\])\s*:?\s+",
+        rf"\s*(?:<p[^>]*>\s*)?(?:<sup>\s*{FOOTNOTE_MARKER_PATTERN}\s*</sup>|\[\^[^\]]+\])\s*:?\s+",
         line,
         re.I,
     ):
@@ -667,9 +836,12 @@ def body_footnote_marker_locations(text: str) -> dict[str, list[int]]:
         ):
             continue
         for marker in footnote_markers_in_text(line):
-            if marker.isdigit():
-                locations.setdefault(marker, []).append(line_no)
+            locations.setdefault(marker, []).append(line_no)
     return locations
+
+
+FOOTNOTE_MARKER_CHARS = r"0-9A-Za-z*\u2460-\u24FF\uFF10-\uFF19"
+FOOTNOTE_MARKER_PATTERN = rf"[{FOOTNOTE_MARKER_CHARS}]+"
 
 
 def validate_footnote_layout_text(text: str, failures: list[str]) -> None:
@@ -688,12 +860,10 @@ def validate_footnote_layout_text(text: str, failures: list[str]) -> None:
             continue
         body_scan_lines.append(line)
 
-    numeric_markers = [
-        marker for marker in footnote_markers_in_text("\n".join(body_scan_lines)) if marker.isdigit()
-    ]
-    if numeric_markers and end_start is None:
+    body_markers = footnote_markers_in_text("\n".join(body_scan_lines))
+    if body_markers and end_start is None:
         failures.append(
-            "Numeric body footnote markers exist but no Footnotes/Notes section was found before References."
+            "Body footnote markers exist but no Footnotes/Notes section was found before References."
         )
 
     for line_no, line in enumerate(lines, 1):
@@ -704,19 +874,27 @@ def validate_footnote_layout_text(text: str, failures: list[str]) -> None:
             or should_skip_footnote_layout_line(line_no, line, table_ranges)
         ):
             continue
-        if re.fullmatch(r"\s*\$?\s*(?:<sup>\s*\^?\{?\d+\}?\s*</sup>|\[\^\d+\])\s*\$?\s*", line):
+        clean_body_line = re.sub(r"^\s*(?:<(?:p|div|li)[^>]*>\s*)?", "", line, flags=re.I)
+        if re.fullmatch(
+            rf"\s*\$?\s*(?:<sup>\s*\^?\{{?{FOOTNOTE_MARKER_PATTERN}\}}?\s*</sup>|\[\^{FOOTNOTE_MARKER_PATTERN}\])\s*\$?\s*(?:</(?:p|div|li)>\s*)?",
+            clean_body_line,
+            flags=re.I,
+        ):
             failures.append(
                 f"Isolated body footnote marker at line {line_no}; attach the marker to the PDF body sentence or remove the duplicate."
             )
-        if re.match(r"\s*\$?\s*<sup>\s*\^?\{?\d+\}?\s*</sup>\s*\$?\s+\S", line):
+        if re.match(rf"\s*\$?\s*<sup>\s*\^?\{{?{FOOTNOTE_MARKER_PATTERN}\}}?\s*</sup>\s*\$?\s+\S", clean_body_line):
             failures.append(
                 f"Footnote text appears in the body at line {line_no}; move footnotes to a Footnotes/Notes section."
             )
-        if re.match(r"\s*\[\^\d+\]\s*:?\s+\S", line) or re.match(r"\s*\[\^\d+\]:\s*\S", line):
+        if re.match(rf"\s*\[\^{FOOTNOTE_MARKER_PATTERN}\]\s*:?\s+\S", clean_body_line) or re.match(
+            rf"\s*\[\^{FOOTNOTE_MARKER_PATTERN}\]:\s*\S",
+            clean_body_line,
+        ):
             failures.append(
                 f"Markdown footnote text appears in the body at line {line_no}; move footnotes to a Footnotes/Notes section."
             )
-        if re.search(r"\$\s*\^[0-9A-Za-z*]+\s*[A-Za-z\\]", line):
+        if re.search(rf"\$\s*\^{FOOTNOTE_MARKER_PATTERN}\s*[A-Za-z\\]", line):
             failures.append(
                 f"Possible footnote marker was absorbed into inline math at line {line_no}."
             )
@@ -740,7 +918,8 @@ def has_fixed_effect_phrase(text: str, terms: list[str]) -> bool:
 def validate_formula_explanation_text(text: str, failures: list[str]) -> None:
     for match in re.finditer(r"\$\$(.*?)\$\$", text, re.S):
         formula = match.group(1)
-        if not re.search(r"(?:\\nu|ν)_?\{?[ict]\}?", formula):
+        has_greek_confusion_candidate = re.search(r"(?:\\nu|ν|\\mu|μ|\\lambda|λ)_?\{?[A-Za-z0-9]*\}?", formula)
+        if not has_greek_confusion_candidate and not re.search(r"\\gamma_?\{?[A-Za-z0-9]*\}?", formula):
             continue
         following = text[match.end() : match.end() + 1800]
         following_until_heading = re.split(r"\n#{1,6}\s+", following, maxsplit=1)[0]
@@ -750,6 +929,31 @@ def validate_formula_explanation_text(text: str, failures: list[str]) -> None:
             line_no = line_number_for_offset(text, match.end())
             failures.append(
                 f"Possible Greek nu OCR confusion in formula explanation after display formula near line {line_no}."
+            )
+        mu_dims = set(re.findall(r"(?:\\mu|μ)_?\{?([A-Za-z0-9]+)\}?", formula))
+        u_dims = set(re.findall(r"\$u_\{?([A-Za-z0-9]+)\}?\$", following_until_heading))
+        if (mu_dims and mu_dims & u_dims) or (re.search(r"(?:\\mu|μ)(?!_)", formula) and re.search(r"\$u\$", following_until_heading)):
+            line_no = line_number_for_offset(text, match.end())
+            failures.append(
+                f"Possible Greek mu OCR confusion in formula explanation after display formula near line {line_no}."
+            )
+        lambda_dims = set(re.findall(r"(?:\\lambda|λ)_?\{?([A-Za-z0-9]+)\}?", formula))
+        l_dims = set(re.findall(r"\$l_\{?([A-Za-z0-9]+)\}?\$", following_until_heading))
+        if (lambda_dims and lambda_dims & l_dims) or (
+            re.search(r"(?:\\lambda|λ)(?!_)", formula) and re.search(r"\$l\$", following_until_heading)
+        ):
+            line_no = line_number_for_offset(text, match.end())
+            failures.append(
+                f"Possible Greek lambda OCR confusion in formula explanation after display formula near line {line_no}."
+            )
+        gamma_dims = set(re.findall(r"\\gamma_?\{?([A-Za-z0-9]+)\}?", formula))
+        y_dims = set(re.findall(r"\$y_\{?([A-Za-z0-9]+)\}?\$", following_until_heading))
+        if (gamma_dims and gamma_dims & y_dims) or (
+            re.search(r"\\gamma(?!_)", formula) and re.search(r"\$y\$", following_until_heading)
+        ):
+            line_no = line_number_for_offset(text, match.end())
+            failures.append(
+                f"Possible Greek gamma OCR confusion in formula explanation after display formula near line {line_no}."
             )
         if len(dims) >= 2 and re.search(r"fixed effects?", following_until_heading, re.I):
             for dim, terms in FIXED_EFFECT_DIMENSION_TERMS.items():
@@ -761,25 +965,32 @@ def validate_formula_explanation_text(text: str, failures: list[str]) -> None:
                     )
 
 
-def validate_basic_text(text: str, failures: list[str], warnings: list[str]) -> None:
-    text_without_code = strip_fenced_code_blocks(text)
-    if re.search(r"!\[[^\]]*\]\([^)]+\)", text):
+def validate_basic_text(
+    text: str,
+    failures: list[str],
+    warnings: list[str],
+    documented_anomalies: list[dict[str, Any]] | None = None,
+) -> None:
+    text_without_code = strip_markdown_code(text)
+    if re.search(r"!\[[^\]]*\]\([^)]+\)", text_without_code):
         failures.append("Markdown image links remain; delete image links but keep captions.")
     if any(marker in text for marker in MOJIBAKE_MARKERS):
         failures.append("Mojibake or Unicode replacement markers remain.")
-    if text_without_code.count("$$") % 2:
+    if count_display_math_fences_outside_code(text) % 2:
         failures.append("Unbalanced display math fences.")
     if re.search(r"\b(TODO|FIXME|UNCLEAR|GUESS|NEEDS[-_ ]?VERIFICATION)\b", text_without_code, re.I):
         failures.append("Unresolved English placeholder or uncertainty marker remains.")
     if has_unresolved_chinese_placeholder(text_without_code):
         failures.append("Unresolved Chinese placeholder or uncertainty marker remains.")
-    lowered = text.lower()
+    lowered = text_without_code.lower()
     bad_hyphens = sorted({word for word in ARTIFICIAL_HYPHEN_WORDS if word in lowered})
     if bad_hyphens:
         failures.append(f"Likely line-break hyphenation artifacts remain: {', '.join(bad_hyphens)}.")
-    if re.search(r"[A-Za-z]{2,}-\s*\n\s*[a-z]{2,}", text):
+    hyphenation_assembly_failures = find_hyphenation_assembly_failures(text_without_code)
+    failures.extend(hyphenation_assembly_failures)
+    if not hyphenation_assembly_failures and re.search(r"[A-Za-z]{2,}-\s*\n\s*[a-z]{2,}", text_without_code):
         warnings.append("Line-ending English hyphenation candidates remain; visually confirm they are intentional.")
-    validate_caption_note_artifacts(text_without_code, failures, warnings)
+    validate_caption_note_artifacts(text_without_code, failures, warnings, documented_anomalies)
     validate_footnote_layout_text(text_without_code, failures)
     validate_formula_explanation_text(text_without_code, failures)
 
@@ -788,7 +999,7 @@ def validate_pipe_tables(text: str, failures: list[str]) -> int:
     table_count = 0
     for idx, (start, _end, block) in enumerate(iter_pipe_tables(text), 1):
         table_count += 1
-        widths = [line.count("|") - 1 for line in block]
+        widths = [pipe_separator_count(line) for line in block]
         if len(block) < 2:
             failures.append(f"Pipe table block {idx} at line {start} has fewer than two rows.")
             continue
@@ -812,7 +1023,7 @@ def validate_pipe_tables(text: str, failures: list[str]) -> int:
 
 def footnote_markers_in_text(text: str) -> list[str]:
     markers: list[str] = []
-    for match in re.finditer(r"<sup>\s*\^?\{?([0-9A-Za-z*]+)\}?\s*</sup>|\[\^([^\]]+)\]", text):
+    for match in re.finditer(rf"<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>|\[\^([^\]]+)\]", text):
         markers.append((match.group(1) or match.group(2)).strip())
     return markers
 
@@ -827,13 +1038,22 @@ def line_contains_footnote_marker(line: str, marker: str) -> bool:
 
 def line_starts_with_final_note_marker(line: str, marker: str) -> bool:
     escaped = re.escape(marker)
-    clean = re.sub(r"^\s*(?:[-*]\s*)?(?:<p[^>]*>\s*)?", "", line.strip(), flags=re.I)
+    clean = re.sub(r"^\s*(?:[-*]\s*)?(?:<(?:p|div|li)[^>]*>\s*)?", "", line.strip(), flags=re.I)
     return bool(
         re.match(rf"<sup>\s*\^?\{{?{escaped}\}}?\s*</sup>\s+", clean)
         or re.match(rf"\[{escaped}\]\s+", clean)
         or re.match(rf"\[\^{escaped}\]:?\s+", clean)
-        or re.match(rf"{escaped}\s*(?:[.)、．]|[:：])\s+", clean)
+        or re.match(rf"{escaped}\s*(?:[.)、．:：]|\s+)", clean)
     )
+
+
+def nearby_line_with_footnote_marker(lines: list[str], line_no: int, marker: str, radius: int = 3) -> int | None:
+    start = max(1, line_no - radius)
+    end = min(len(lines), line_no + radius)
+    for candidate in range(start, end + 1):
+        if line_contains_footnote_marker(lines[candidate - 1], marker):
+            return candidate
+    return None
 
 
 def validate_formula_ledger(
@@ -910,6 +1130,7 @@ def validate_table_ledger(
     text: str,
     ledger_path: Path | None,
     failures: list[str],
+    warnings: list[str],
 ) -> None:
     total_tables = pipe_table_count + html_table_count
     lines = text.splitlines()
@@ -926,8 +1147,6 @@ def validate_table_ledger(
         unnumbered_source_table = caption_status in {"unnumbered_source_table", "source_unnumbered", "unnumbered"}
         if not labels and not unnumbered_source_table:
             failures.append(f"Table ledger entry {tid} lacks a table number/title in its caption field.")
-        if representation == "html-required" and html_table_count == 0:
-            failures.append(f"Table ledger entry {tid} requires HTML, but corrected Markdown contains no HTML tables.")
         for field in ["header_verified", "body_verified", "notes_verified", "format_verified"]:
             if not entry.get(field):
                 failures.append(f"Table ledger entry {tid} has {field}=false.")
@@ -952,9 +1171,14 @@ def validate_table_ledger(
                         pdf_note_snippets.append(snippet)
         pdf_note_required = bool(entry.get("pdf_note_present")) or bool(pdf_note_snippets)
 
+        exact_range_window, exact_valid_range = line_window(text, entry.get("md_start_line"), entry.get("md_end_line"), before=0, after=0)
         window, valid_range = line_window(text, entry.get("md_start_line"), entry.get("md_end_line"), before=20, after=5)
         if not valid_range:
             failures.append(f"Table ledger entry {tid} has invalid md_start_line/md_end_line evidence.")
+        elif representation == "html-required" and (not exact_valid_range or "<table" not in exact_range_window.lower()):
+            failures.append(
+                f"Table ledger entry {tid} requires HTML, but no HTML table is found near its cited Markdown line range."
+            )
         elif labels:
             if not any(normalize_search_text(label) in normalize_search_text(window) for label in labels):
                 failures.append(
@@ -966,12 +1190,12 @@ def validate_table_ledger(
                     f"Table ledger entry {tid} is marked as an unnumbered source table but no table block is found near its Markdown line range."
                 )
 
-        note_start = note_end = None
+        note_start = None
         note_text = ""
         try:
-            note_start, note_end, note_text = find_note_lines_after(lines, int(entry.get("md_end_line")), max_after=16)
+            note_start, _note_end, note_text = find_note_lines_after(lines, int(entry.get("md_end_line")), max_after=16)
         except Exception:
-            note_start, note_end, note_text = None, None, ""
+            note_start, note_text = None, ""
         if pdf_note_required:
             if not note_text:
                 failures.append(
@@ -1007,13 +1231,15 @@ def validate_footnote_ledger(
     page_count: int | None,
     ledger_path: Path | None,
     failures: list[str],
+    warnings: list[str],
 ) -> None:
     if final_markers and not footnotes:
         failures.append("Footnote markers exist in corrected Markdown, but footnote_ledger is empty.")
     lines = text.splitlines()
+    marker_text = strip_markdown_code(text)
     end_start, end_end = endnote_section_bounds(text)
     marker_set = set(final_markers)
-    body_marker_locations = body_footnote_marker_locations(text)
+    body_marker_locations = body_footnote_marker_locations(marker_text)
     multiple_allowed_markers: set[str] = set()
     for entry in footnotes:
         marker = str(entry.get("marker") or "").strip()
@@ -1050,7 +1276,7 @@ def validate_footnote_ledger(
         final_marker_text = str(entry.get("final_marker_text") or "").strip()
         if final_marker_text and final_marker_text not in text:
             failures.append(f"Footnote ledger entry {fid} final_marker_text is not present in the final Markdown.")
-        if marker.isdigit():
+        if marker:
             location_type = str(entry.get("pdf_footnote_location") or "").strip().lower()
             if location_type in {"table_note", "title_page", "front_matter", "author_note", "affiliation"}:
                 continue
@@ -1072,16 +1298,27 @@ def validate_footnote_ledger(
             actual_lines = sorted(set(body_marker_locations.get(marker, [])))
             if not declared_lines:
                 failures.append(f"Footnote ledger entry {fid} lacks body_marker_md_line/body_marker_md_lines evidence.")
+            resolved_declared_lines: list[int] = []
             for body_line in sorted(set(declared_lines)):
                 if body_line < 1 or body_line > len(lines):
                     failures.append(f"Footnote ledger entry {fid} cites body marker line {body_line}, outside the final Markdown.")
                 elif not line_contains_footnote_marker(lines[body_line - 1], marker):
-                    failures.append(
-                        f"Footnote ledger entry {fid} cites body marker line {body_line}, but that line does not contain marker {marker!r}."
-                    )
-            if actual_lines and sorted(set(declared_lines)) != actual_lines:
+                    nearby_line = nearby_line_with_footnote_marker(lines, body_line, marker)
+                    if nearby_line is None:
+                        failures.append(
+                            f"Footnote ledger entry {fid} cites body marker line {body_line}, but that line does not contain marker {marker!r}."
+                        )
+                    else:
+                        resolved_declared_lines.append(nearby_line)
+                        warnings.append(
+                            f"Footnote ledger entry {fid} body marker line moved from {body_line} to nearby line {nearby_line}; run reconcile_review_ledgers.py before final visual verification."
+                        )
+                else:
+                    resolved_declared_lines.append(body_line)
+            declared_for_compare = sorted(set(resolved_declared_lines or declared_lines))
+            if actual_lines and declared_for_compare != actual_lines:
                 failures.append(
-                    f"Footnote ledger entry {fid} body marker evidence {sorted(set(declared_lines))} does not match final Markdown marker lines {actual_lines}."
+                    f"Footnote ledger entry {fid} body marker evidence {declared_for_compare} does not match final Markdown marker lines {actual_lines}."
                 )
             note_location = (
                 str(entry.get("footnote_text_location") or "").strip()
@@ -1122,11 +1359,14 @@ def validate_figure_ledger(figures: list[dict[str, Any]], text: str, failures: l
             failures.append(f"Figure ledger entry {fid} image_link is still present in the final Markdown.")
         if entry.get("removed_from_final") is not True:
             failures.append(f"Figure ledger entry {fid} has removed_from_final!=true.")
-        if entry.get("caption_preserved") is not True:
-            failures.append(f"Figure ledger entry {fid} has caption_preserved!=true.")
         caption = str(entry.get("caption") or "").strip()
-        if caption and normalize_search_text(caption) not in normalized_text:
-            failures.append(f"Figure ledger entry {fid} caption is not present in the final Markdown.")
+        if caption:
+            if entry.get("caption_preserved") is not True:
+                failures.append(f"Figure ledger entry {fid} has caption_preserved!=true.")
+            if normalize_search_text(caption) not in normalized_text:
+                failures.append(f"Figure ledger entry {fid} caption is not present in the final Markdown.")
+        elif not image_link and entry.get("caption_preserved") is not True:
+            failures.append(f"Figure ledger entry {fid} has no image_link/caption evidence and caption_preserved!=true.")
         if entry.get("notes_expected") and entry.get("notes_preserved") is not True:
             failures.append(f"Figure ledger entry {fid} has notes_expected=true but notes_preserved!=true.")
         if entry.get("notes_expected") and is_blankish(entry.get("notes_md_line_range")):
@@ -1292,8 +1532,9 @@ def validate_ledgers(
         text,
         ledger_path,
         failures,
+        warnings,
     )
-    validate_footnote_ledger(ledger.get("footnote_ledger") or [], final_markers, text, page_count, ledger_path, failures)
+    validate_footnote_ledger(ledger.get("footnote_ledger") or [], final_markers, text, page_count, ledger_path, failures, warnings)
     validate_figure_ledger(ledger.get("figure_ledger") or [], text, failures)
     validate_reading_order_ledger(ledger.get("reading_order_ledger") or [], ledger_path, page_count, failures, warnings)
     validate_source_anomalies(ledger, text, page_count, ledger_path, failures)
@@ -1322,13 +1563,19 @@ def validate_issues(issue_ledger: dict[str, Any] | None, text: str, failures: li
 def validate_scorecard(scorecard: dict[str, Any] | None, failures: list[str]) -> None:
     if scorecard is None:
         return
-    threshold = scorecard.get("threshold", 98)
-    score = scorecard.get("score")
-    if not isinstance(score, (int, float)) or score < threshold:
-        failures.append(f"Scorecard score {score!r} is below threshold {threshold}.")
+    threshold_raw = scorecard.get("threshold", 98)
+    threshold = numeric_value(threshold_raw)
+    if threshold is None:
+        failures.append(f"Scorecard threshold {threshold_raw!r} is not numeric.")
+        threshold = 98.0
+    score_raw = scorecard.get("score")
+    score = numeric_value(score_raw)
+    if score is None or score < threshold:
+        failures.append(f"Scorecard score {score_raw!r} is below threshold {threshold:g}.")
     total_score = scorecard.get("total_score")
-    if total_score is not None and total_score != score:
-        failures.append(f"Scorecard score {score!r} does not match total_score {total_score!r}.")
+    total_score_value = numeric_value(total_score) if total_score is not None else None
+    if total_score is not None and (total_score_value is None or score is None or abs(total_score_value - score) > 0.01):
+        failures.append(f"Scorecard score {score_raw!r} does not match total_score {total_score!r}.")
 
     categories = scorecard.get("categories")
     if not isinstance(categories, dict) or not categories:
@@ -1340,27 +1587,32 @@ def validate_scorecard(scorecard: dict[str, Any] | None, failures: list[str]) ->
             if not isinstance(category, dict):
                 failures.append(f"Scorecard category {name!r} is not an object.")
                 continue
-            points = category.get("points")
-            awarded = category.get("awarded")
-            if not isinstance(points, (int, float)) or points < 0:
-                failures.append(f"Scorecard category {name!r} has invalid points {points!r}.")
+            points_raw = category.get("points")
+            awarded_raw = category.get("awarded")
+            points = numeric_value(points_raw)
+            awarded = numeric_value(awarded_raw)
+            if points is None or points < 0:
+                failures.append(f"Scorecard category {name!r} has invalid points {points_raw!r}.")
                 continue
-            if not isinstance(awarded, (int, float)):
-                failures.append(f"Scorecard category {name!r} has invalid awarded value {awarded!r}.")
+            if awarded is None:
+                failures.append(f"Scorecard category {name!r} has invalid awarded value {awarded_raw!r}.")
                 continue
             if awarded < 0 or awarded > points:
                 failures.append(
-                    f"Scorecard category {name!r} awarded value {awarded!r} is outside 0-{points!r}."
+                    f"Scorecard category {name!r} awarded value {awarded_raw!r} is outside 0-{points_raw!r}."
                 )
             awarded_sum += float(awarded)
             points_sum += float(points)
         if points_sum and abs(points_sum - 100.0) > 0.01:
             failures.append(f"Scorecard category points sum to {points_sum:g}, not 100.")
-        if isinstance(score, (int, float)) and abs(awarded_sum - float(score)) > 0.01:
+        if score is not None and abs(awarded_sum - score) > 0.01:
             failures.append(
-                f"Scorecard score {score!r} does not equal summed category awarded points {awarded_sum:g}."
+                f"Scorecard score {score_raw!r} does not equal summed category awarded points {awarded_sum:g}."
             )
     gates = scorecard.get("hard_gates", {})
+    if not isinstance(gates, dict):
+        failures.append("Scorecard hard_gates must be an object.")
+        gates = {}
     for gate in [
         "formula_gate",
         "formula_explanation_gate",
@@ -1369,6 +1621,11 @@ def validate_scorecard(scorecard: dict[str, Any] | None, failures: list[str]) ->
         "footnote_gate",
         "footnote_endnote_gate",
         "linear_assembly_gate",
+        "latex_artifact_gate",
+        "figure_caption_sequence_gate",
+        "formula_residual_gate",
+        "reference_entry_gate",
+        "independent_audit_gate",
         "issue_gate",
         "validator_gate",
     ]:
@@ -1434,22 +1691,24 @@ def main() -> int:
     failures: list[str] = []
     warnings: list[str] = []
 
-    validate_basic_text(text, failures, warnings)
-    text_without_code = strip_fenced_code_blocks(text)
+    ledger = read_json(args.ledger, "review ledger", failures)
+    issue_ledger = read_json(args.issues, "issue ledger", failures)
+    scorecard = read_json(args.scorecard, "scorecard", failures)
+    documented_anomalies = ledger.get("source_anomaly_ledger") if isinstance(ledger, dict) else []
+
+    validate_basic_text(text, failures, warnings, documented_anomalies if isinstance(documented_anomalies, list) else [])
+    text_without_code = strip_markdown_code(text)
     display_formulas = re.findall(r"\$\$(.*?)\$\$", text_without_code, flags=re.S)
-    pipe_table_count = validate_pipe_tables(text, failures)
-    html_table_count = len(html_table_line_ranges(text))
-    html_table_open_count = len(re.findall(r"<table\b", text, re.I))
-    html_table_close_count = len(re.findall(r"</table>", text, re.I))
+    pipe_table_count = validate_pipe_tables(text_without_code, failures)
+    html_table_count = len(html_table_line_ranges(text_without_code))
+    html_table_open_count = len(re.findall(r"<table\b", text_without_code, re.I))
+    html_table_close_count = len(re.findall(r"</table>", text_without_code, re.I))
     if html_table_open_count != html_table_close_count:
         failures.append(
             f"HTML table tags are unbalanced: {html_table_open_count} '<table' opener(s) but {html_table_close_count} '</table>' closer(s)."
         )
-    final_markers = footnote_markers_in_text(text)
+    final_markers = footnote_markers_in_text(text_without_code)
 
-    ledger = read_json(args.ledger, "review ledger", failures)
-    issue_ledger = read_json(args.issues, "issue ledger", failures)
-    scorecard = read_json(args.scorecard, "scorecard", failures)
     page_count, page_texts = validate_pdf_text_length(args.pdf, text, warnings)
     validate_pdf_backed_ocr_confusions(text_without_code, page_texts, failures)
 
@@ -1462,7 +1721,7 @@ def main() -> int:
         pipe_table_count,
         html_table_count,
         final_markers,
-        text,
+        text_without_code,
         failures,
         warnings,
     )

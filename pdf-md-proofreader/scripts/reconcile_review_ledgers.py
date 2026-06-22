@@ -3,16 +3,25 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import check_run_state
 from _atomic_io import atomic_write_json, atomic_write_text
 
 
 REPORT_VERSION = "1.0"
 ENDNOTE_HEADING_RE = re.compile(r"^#{1,6}\s*(footnotes?|endnotes?|notes?|\u811a\u6ce8|\u6ce8\u91ca)\b", re.I)
 REFERENCE_HEADING_RE = re.compile(r"^#{1,6}\s*(references|bibliography|\u53c2\u8003\u6587\u732e)\b", re.I)
+FOOTNOTE_MARKER_CHARS = r"0-9A-Za-z*\u2460-\u24FF\uFF10-\uFF19"
+FOOTNOTE_MARKER_PATTERN = rf"[{FOOTNOTE_MARKER_CHARS}]+"
+ENCLOSED_FOOTNOTE_MARKER_PATTERN = r"[\u2460-\u24FF]"
 NOTE_LINE_RE = re.compile(r"^\s*(?:notes?|source|sources|\u6ce8|\u8d44\u6599\u6765\u6e90)\s*[:\uff1a]", re.I)
 TABLE_CAPTION_RE = re.compile(r"^\s*(?:\*\*)?\s*(?:table|appendix\s+table|\u8868|\u9644\u8868)\s*[\wA-Za-z0-9.\-]*", re.I)
 FIGURE_CAPTION_RE = re.compile(r"^\s*(?:\*\*)?\s*(?:fig(?:ure)?\.?|figure|\u56fe|\u9644\u56fe)\s*[\wA-Za-z0-9.\-]*", re.I)
@@ -229,7 +238,7 @@ def body_footnote_locations(lines: list[str], table_blocks_: list[dict[str, Any]
             continue
         if REFERENCE_HEADING_RE.match(line.strip()):
             break
-        for match in re.finditer(r"<sup>\s*\^?\{?([0-9A-Za-z*]+)\}?\s*</sup>|\[\^([^\]]+)\]", line):
+        for match in re.finditer(rf"<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>|\[\^([^\]]+)\]", line):
             marker = (match.group(1) or match.group(2) or "").strip()
             if marker:
                 locations.setdefault(marker, []).append(line_no)
@@ -243,14 +252,95 @@ def final_note_locations(lines: list[str]) -> dict[str, int]:
     locations: dict[str, int] = {}
     for line_no in range(start + 1, end + 1):
         line = lines[line_no - 1].strip()
+        line = re.sub(r"^\s*(?:[-*]\s*)?(?:<(?:p|div|li)[^>]*>\s*)?", "", line, flags=re.I)
         match = re.match(
-            r"^(?:[-*]\s*)?(?:\[(\d+)\]|\[\^(\d+)\]:?|(\d+)[.)\u3001\uff0e:：]|<sup>\s*\^?\{?(\d+)\}?\s*</sup>)\s+",
+            rf"^(?:\[({FOOTNOTE_MARKER_PATTERN})\]|\[\^([^\]]+)\]:?"
+            rf"|({FOOTNOTE_MARKER_PATTERN})[.)\u3001\uff0e:：]"
+            rf"|<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>"
+            rf"|({ENCLOSED_FOOTNOTE_MARKER_PATTERN}{{1,4}}))\s+",
             line,
         )
         if match:
             marker = next(group for group in match.groups() if group)
             locations.setdefault(marker, line_no)
     return locations
+
+
+def footnote_entry_is_table_note(entry: dict[str, Any]) -> bool:
+    return str(entry.get("pdf_footnote_location") or entry.get("final_note_section") or "").strip().lower() == "table_note"
+
+
+def merge_line_lists(primary: dict[str, Any], duplicate: dict[str, Any]) -> None:
+    lines: list[int] = []
+    for entry in [primary, duplicate]:
+        values = entry.get("body_marker_md_lines")
+        if isinstance(values, list):
+            for value in values:
+                try:
+                    lines.append(int(value))
+                except Exception:
+                    continue
+        for field in ["body_marker_md_line", "draft_md_line"]:
+            try:
+                value = int(entry.get(field))
+            except Exception:
+                continue
+            if value > 0:
+                lines.append(value)
+    merged = sorted(set(lines))
+    if merged:
+        primary["body_marker_md_lines"] = merged
+        primary["body_marker_md_line"] = merged[0]
+        primary["draft_md_line"] = primary.get("draft_md_line") or merged[0]
+
+
+def merge_duplicate_footnote_entries(entries: list[Any], warnings: list[str]) -> list[str]:
+    primary_by_marker: dict[str, dict[str, Any]] = {}
+    merged_ids: list[str] = []
+    kept: list[Any] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            kept.append(entry)
+            continue
+        marker = str(entry.get("marker") or "").strip()
+        if not marker or footnote_entry_is_table_note(entry):
+            kept.append(entry)
+            continue
+        primary = primary_by_marker.get(marker)
+        if primary is None:
+            primary_by_marker[marker] = entry
+            kept.append(entry)
+            continue
+        source_id = str(entry.get("id") or "<unknown>")
+        target_id = str(primary.get("id") or "<unknown>")
+        merge_line_lists(primary, entry)
+        for field in [
+            "marker_style",
+            "pdf_page",
+            "pdf_footnote_page",
+            "pdf_footnote_location",
+            "pdf_page_image",
+            "final_marker_text",
+            "footnote_text_location",
+            "final_note_section",
+            "final_note_md_line",
+        ]:
+            if not primary.get(field) and entry.get(field):
+                primary[field] = entry[field]
+        for field in ["moved_to_endnotes", "marker_verified", "text_verified", "visual_checked_by_main_agent"]:
+            if entry.get(field) and not primary.get(field):
+                primary[field] = entry[field]
+        if primary.get("verification_status") != "verified" and entry.get("verification_status") == "verified":
+            primary["verification_status"] = "verified"
+        existing_notes = str(primary.get("notes") or "").strip()
+        duplicate_notes = str(entry.get("notes") or "").strip()
+        merge_note = f"Merged duplicate footnote ledger entry {source_id} by reconcile_review_ledgers.py."
+        primary["notes"] = " ".join(part for part in [existing_notes, duplicate_notes, merge_note] if part)
+        warnings.append(f"{source_id}: merged duplicate footnote marker {marker!r} into {target_id}.")
+        merged_ids.append(target_id)
+    if len(kept) != len(entries):
+        entries[:] = kept
+    return merged_ids
 
 
 def reconcile_formulas(ledger: dict[str, Any], md: str, lines: list[str], warnings: list[str]) -> list[str]:
@@ -382,9 +472,10 @@ def reconcile_footnotes(ledger: dict[str, Any], lines: list[str], tables: list[d
     note_locations = final_note_locations(lines)
     entries = ledger.setdefault("footnote_ledger", [])
     changed: list[str] = []
+    changed.extend(merge_duplicate_footnote_entries(entries, warnings))
     by_marker: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
-        if isinstance(entry, dict):
+        if isinstance(entry, dict) and not footnote_entry_is_table_note(entry):
             by_marker.setdefault(str(entry.get("marker") or "").strip(), []).append(entry)
     for marker, locs in body_locations.items():
         if marker not in by_marker:
@@ -396,6 +487,7 @@ def reconcile_footnotes(ledger: dict[str, Any], lines: list[str], tables: list[d
                 "body_marker_md_lines": locs,
                 "allow_multiple_body_markers": False,
                 "pdf_page": None,
+                "pdf_footnote_location": "unknown",
                 "pdf_page_image": "",
                 "final_marker_text": f"<sup>{marker}</sup>",
                 "footnote_text_location": str(note_locations.get(marker, "")),
@@ -466,10 +558,27 @@ def reconcile_figures(
         if json.dumps(entry, ensure_ascii=True, sort_keys=True) != before:
             changed.append(str(entry.get("id", f"FIG{idx + 1:03d}")))
     if prune_stale and len(entries) > len(figure_caption_lines):
-        for stale in entries[len(figure_caption_lines) :]:
-            if isinstance(stale, dict):
-                warnings.append(f"{stale.get('id', '<unknown>')}: pruned stale figure ledger entry with no final caption candidate.")
-        del entries[len(figure_caption_lines) :]
+        kept: list[Any] = []
+        for idx, entry in enumerate(entries):
+            if idx < len(figure_caption_lines) or not isinstance(entry, dict):
+                kept.append(entry)
+                continue
+            link = str(entry.get("image_link") or "").strip()
+            caption = str(entry.get("caption") or "").strip()
+            caption_line = entry.get("caption_md_line")
+            if link:
+                kept.append(entry)
+                warnings.append(
+                    f"{entry.get('id', '<unknown>')}: kept image-link figure ledger entry during prune; verify removed_from_final/caption evidence manually."
+                )
+            elif caption or caption_line:
+                kept.append(entry)
+                warnings.append(
+                    f"{entry.get('id', '<unknown>')}: kept figure ledger entry with existing caption evidence during prune."
+                )
+            else:
+                warnings.append(f"{entry.get('id', '<unknown>')}: pruned stale empty figure ledger entry with no final caption candidate.")
+        entries[:] = kept
     return changed
 
 
@@ -500,18 +609,21 @@ def update_run_state(workdir: Path, report: dict[str, Any]) -> None:
         return
     run_state["delivery_status"] = "not_ready"
     run_state["current_phase"] = "ledger_reconciliation" if report["warnings"] else run_state.get("current_phase", "ledger_reconciliation")
+    check_run_state.refresh_run_state_metadata(run_state, str(run_state.get("current_phase") or "ledger_reconciliation"))
     run_state["next_action"] = (
         "Resolve warnings in ledger_reconcile_report.json, then visually verify affected ledger entries."
         if report["warnings"]
         else "Visually verify reconciled ledger entries, update progress units, then run validation."
     )
-    run_state["next_command"] = {
-        "kind": "ledger_reconciliation",
-        "script": "scripts/reconcile_review_ledgers.py",
-        "workdir": str(workdir),
-    }
+    run_state["next_command"] = check_run_state.script_command(
+        "ledger_reconciliation",
+        "scripts/reconcile_review_ledgers.py",
+        workdir,
+        md=report.get("md") or "",
+    )
     run_state["last_checkpoint_at"] = utc_now()
     atomic_write_json(run_state_path, run_state)
+    check_run_state.refresh_resume_note_if_possible(workdir)
 
 
 def write_summary(path: Path, report: dict[str, Any]) -> None:

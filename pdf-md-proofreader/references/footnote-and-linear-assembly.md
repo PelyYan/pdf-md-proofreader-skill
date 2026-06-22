@@ -58,6 +58,7 @@ For each such page, verify:
 - Tables and captions stay with the correct surrounding text.
 - Footnote markers remain in the body and footnote text moves to the final Footnotes/Notes section.
 - No body footnote marker is left as a standalone line. Attach it to the sentence where the PDF marker appears or remove it if it is a duplicate.
+- No line-break hyphenated English word is split across an inserted figure, table, caption, note, or page break; merge the word and place the intervening object at the visually correct PDF location.
 - Page headers, running titles, page numbers, and journal furniture are removed unless they are article content.
 
 Do not use a whole-page text extraction as final text when it places footnotes before the paragraph continues or inserts table text in the wrong place.

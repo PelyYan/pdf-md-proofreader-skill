@@ -33,6 +33,10 @@ def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None
         path.write_text(text, encoding=encoding)
         tmp.unlink(missing_ok=True)
     except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         if last_error is not None:
             raise last_error
         raise

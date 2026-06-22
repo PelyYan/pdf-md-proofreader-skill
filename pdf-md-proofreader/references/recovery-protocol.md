@@ -25,6 +25,8 @@ Before editing any file:
 4. Run `scripts/task_doctor.py`.
 5. Follow `run_state.json.next_command` only.
 
+For script commands, `next_command.args` is the complete executable argument array, starting with the Python executable and the resolved bundled script path. Execute that array as-is; do not rebuild it from memory.
+
 Do not infer progress from chat history, terminal scrollback, a prior shell working directory, or memory of earlier steps.
 
 ## Task Doctor
@@ -131,11 +133,11 @@ For repair iteration, prefer:
 python scripts/run_validation_round.py --workdir "<workdir>" --pdf "<source.pdf>" --md "<paper.corrected.md>"
 ```
 
-This captures validator output as `validation_round_report.json` and keeps `NOT READY` from looking like a tool crash. Use `validate_corrected_md.py` directly only for low-level debugging or strict automation.
+This captures validator and independent-audit output as `validation_round_report.json` and keeps `FAIL` or `NOT READY` from looking like a tool crash. Use `validate_corrected_md.py` directly only for low-level debugging or strict automation.
 
 ## Graceful Stop Rules
 
 - Do not run more than two validation-repair rounds with no blocker reduction before generating `status_report.md` and reporting to the user.
 - Do not continue after a state-write, encoding, or transaction failure without a recovery report.
-- Do not mark scorecard gates true while the matching ledger is empty, stale, or unverified.
+- Do not mark scorecard gates true while the matching ledger, validator, or `final_independent_audit_report.json` evidence is empty, stale, or unverified.
 - If broad discovery commands are used repeatedly without reaching `next_command`, stop and run `task_doctor.py`.

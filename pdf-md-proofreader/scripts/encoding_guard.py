@@ -3,10 +3,16 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import check_run_state
 from _atomic_io import atomic_write_json, atomic_write_text
 
 
@@ -102,7 +108,7 @@ def collect_files(workdir: Path, extra_files: list[Path]) -> list[tuple[Path, bo
     return list(unique.values())
 
 
-def update_run_state_for_failure(workdir: Path, blockers: list[str]) -> None:
+def update_run_state_for_failure(workdir: Path, blockers: list[str], extra_files: list[Path]) -> None:
     run_state_path = workdir / "run_state.json"
     if not run_state_path.exists():
         return
@@ -115,15 +121,17 @@ def update_run_state_for_failure(workdir: Path, blockers: list[str]) -> None:
         return
     run_state["delivery_status"] = "not_ready"
     run_state["current_phase"] = "encoding_recovery"
+    check_run_state.refresh_run_state_metadata(run_state, "encoding_recovery")
     run_state["next_action"] = "Resolve encoding_guard.py blockers before editing or validating the Markdown."
-    run_state["next_command"] = {
-        "kind": "encoding_recovery",
-        "script": "scripts/encoding_guard.py",
-        "workdir": str(workdir),
-    }
+    next_command = check_run_state.script_command("encoding_recovery", "scripts/encoding_guard.py", workdir)
+    for path in extra_files:
+        next_command.setdefault("files", []).append(str(path))
+        next_command["args"].extend(["--file", str(path)])
+    run_state["next_command"] = next_command
     run_state["encoding_blockers"] = blockers
     run_state["last_checkpoint_at"] = utc_now()
     atomic_write_json(run_state_path, run_state)
+    check_run_state.refresh_resume_note_if_possible(workdir)
 
 
 def write_summary(path: Path, report: dict[str, Any]) -> None:
@@ -186,7 +194,7 @@ def main() -> int:
     atomic_write_json(workdir / "encoding_guard_report.json", report)
     write_summary(workdir / "encoding_guard_summary.md", report)
     if blockers and not args.no_state_update:
-        update_run_state_for_failure(workdir, blockers)
+        update_run_state_for_failure(workdir, blockers, args.file)
 
     print(report["verdict"])
     if blockers:

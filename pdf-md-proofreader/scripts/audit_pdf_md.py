@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from _atomic_io import atomic_write_json, atomic_write_text
 
@@ -34,13 +39,37 @@ def iter_pipe_tables(text: str) -> list[list[str]]:
     return blocks
 
 
+def strip_fenced_code_blocks(text: str) -> str:
+    lines: list[str] = []
+    in_fence = False
+    fence_marker = ""
+    for line in text.splitlines():
+        fence_match = re.match(r"\s*(```+|~~~+)", line)
+        if fence_match:
+            marker_type = fence_match.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker_type
+            elif marker_type == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            lines.append("")
+            continue
+        lines.append("" if in_fence else line)
+    return "\n".join(lines)
+
+
+def pipe_separator_count(line: str) -> int:
+    return max(0, re.sub(r"\\\|", "", line).count("|") - 1)
+
+
 def is_separator(line: str) -> bool:
     return bool(re.fullmatch(r"\s*\|[\s:\-|]+\|\s*", line))
 
 
 def table_warnings(block: list[str]) -> list[str]:
     warnings: list[str] = []
-    widths = [line.count("|") - 1 for line in block]
+    widths = [pipe_separator_count(line) for line in block]
     if len(set(widths)) > 1:
         warnings.append(f"inconsistent column counts: {widths}")
     if len(block) < 2:
@@ -69,14 +98,15 @@ def audit_markdown(md_path: Path) -> dict[str, Any]:
         encoding_error = str(exc)
 
     formulas = re.findall(r"\$\$(.*?)\$\$", text, flags=re.S)
-    tables = iter_pipe_tables(text)
+    text_for_structure = strip_fenced_code_blocks(text)
+    tables = iter_pipe_tables(text_for_structure)
     table_info = []
     for idx, block in enumerate(tables, 1):
         table_info.append(
             {
                 "index": idx,
                 "rows": len(block),
-                "approx_columns": max((line.count("|") - 1 for line in block), default=0),
+                "approx_columns": max((pipe_separator_count(line) for line in block), default=0),
                 "warnings": table_warnings(block),
                 "preview": block[:5],
             }
@@ -86,7 +116,7 @@ def audit_markdown(md_path: Path) -> dict[str, Any]:
         "replacement_char": text.count("\ufffd"),
         "mojibake_common": len(
             re.findall(
-                r"\ufffd|\u951f\u65a4\u62f7|(?:\u951b|\u6d93|\u93c2|\u7f01|\u9428|\u953b|\u95ab|\u9358|\u9518|\u93c8|\u95c6){2,}",
+                r"\u951f\u65a4\u62f7|(?:\u951b|\u6d93|\u93c2|\u7f01|\u9428|\u953b|\u95ab|\u9358|\u9518|\u93c8|\u95c6){2,}",
                 text,
             )
         ),
@@ -103,6 +133,7 @@ def audit_markdown(md_path: Path) -> dict[str, Any]:
         "bytes": len(raw),
         "encoding": encoding,
         "encoding_error": encoding_error,
+        "metrics_suppressed_due_to_encoding_error": bool(encoding_error),
         "characters": len(text),
         "lines": text.count("\n") + 1,
         "headings": len(re.findall(r"^#{1,6}\s+", text, re.M)),

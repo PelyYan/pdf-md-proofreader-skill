@@ -104,6 +104,7 @@ Never deliver a pipe table where the separator row appears after multiple header
 
 - Verify every sentence against the PDF.
 - Repair line-wrap hyphenation without changing wording.
+- Reject any English word split by a figure, table, caption, note, or page break; the final Markdown must not leave fragments such as `word-` and a later lowercase continuation.
 - Preserve technical terms, abbreviations, and keywords.
 - Check all numbers, years, and named theories/datasets.
 
@@ -135,6 +136,7 @@ If inspection still cannot resolve the issue, report the exact page and item to 
 - `scorecard.json` records category scores and hard gates; category awarded points must sum to the score.
 - `encoding_guard.py` has no file-level blockers; terminal display mojibake alone is not a blocker, but real U+FFFD, unparseable JSON, or mojibake inside files must be fixed.
 - If validation failed in repair rounds, `validation_round_report.json` was used as the repair list and `status_report.md` was generated before continuing after two no-progress rounds.
-- Final score is at least 98/100 with all required hard gates passed: `formula_gate`, `formula_explanation_gate`, `table_gate`, `table_evidence_gate`, `footnote_gate`, `footnote_endnote_gate`, `reading_order_gate` or documented not-applicable status, `linear_assembly_gate`, `issue_gate`, and `validator_gate`.
+- Final score is at least 98/100 with all required hard gates passed: `formula_gate`, `formula_explanation_gate`, `table_gate`, `table_evidence_gate`, `footnote_gate`, `footnote_endnote_gate`, `reading_order_gate` or documented not-applicable status, `linear_assembly_gate`, `latex_artifact_gate`, `figure_caption_sequence_gate`, `formula_residual_gate`, `reference_entry_gate`, `independent_audit_gate`, `issue_gate`, and `validator_gate`.
 - `final_readiness_check.py` has printed `READY`, and `final_readiness_report.json` records `verdict: "READY"`.
+- `final_independent_audit_report.json` records `verdict: "PASS"`.
 - The paper-directory `<paper-stem>.corrected.md` exists and matches the Markdown validated by `final_readiness_check.py`.

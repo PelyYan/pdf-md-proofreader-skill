@@ -22,6 +22,23 @@ It focuses on:
 - References, English abstracts/summaries, appendices, and other high-risk paper sections.
 - Durable review ledgers, resumable checkpoints, validation reports, and final readiness checks for long-running proofreading jobs.
 
+## Latest Update
+
+The current version strengthens the workflow for long academic papers where a simple PDF-text comparison is not reliable.
+
+Highlights:
+
+- Added a final independent audit gate that checks the corrected Markdown without trusting ledger self-reports.
+- Expanded `final_readiness_check.py` so delivery requires the validator, encoding guard, independent audit, scorecard gates, and paper-directory deliverable match to pass together.
+- Improved resumable execution with `task_doctor.py`, `run_validation_round.py`, `generate_status_report.py`, durable `next_command` fields, and clearer recovery behavior after context compaction or interrupted runs.
+- Strengthened ledger normalization and reconciliation for formulas, tables, figures, footnotes, reading-order evidence, and source anomalies.
+- Improved two-column and mixed-layout handling through candidate reading-order extraction plus visual verification requirements.
+- Improved Chinese and English footnote handling, including endnote-style output before references and safer handling of circled Chinese footnote markers.
+- Tightened table, figure caption, reference, formula-residual, OCR-artifact, and encoding checks to catch errors that can survive ordinary Markdown validation.
+- Added more Windows/NAS-friendly atomic file writing and UTF-8/UTF-8-SIG handling.
+
+This update does not make the workflow fully automatic. It makes long jobs safer to resume and harder to falsely mark as complete.
+
 ## Prerequisite: Convert PDF With Marker
 
 Install and use Marker according to its upstream documentation:

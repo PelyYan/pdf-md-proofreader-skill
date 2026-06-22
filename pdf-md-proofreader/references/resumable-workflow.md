@@ -64,6 +64,8 @@ Before editing:
 4. Read `task_doctor_summary.md` and `resume_note.md`.
 5. Execute only `run_state.json.next_command`.
 
+For script commands, `next_command.args` is the complete executable argument array, starting with the Python executable and the resolved bundled script path. Execute that array as-is; do not rebuild it from memory.
+
 Do not depend on prior `cd`, shell variables, terminal scrollback, unreported subagent results, or chat memory.
 
 ## Atomic Units
@@ -175,11 +177,12 @@ The status report is not a delivery artifact unless the user asks for logs.
 Delivery requires all of the following:
 
 - `progress_ledger.json` has no `pending`, `in_progress`, or unreported `blocked` units.
-- Before the final validator run, set the manually verified `scorecard.json` hard gates to true, including `validator_gate`; the validator then checks that the scorecard claims are consistent with the ledgers and Markdown.
+- Before the final readiness run, set the manually verified `scorecard.json` hard gates to true only after the corresponding evidence is complete. This includes `validator_gate` and the independent-audit gates: `latex_artifact_gate`, `figure_caption_sequence_gate`, `formula_residual_gate`, `reference_entry_gate`, and `independent_audit_gate`.
 - The paper-directory deliverable `<paper-stem>.corrected.md` exists and matches the validated Markdown. If `run_state.json.final_delivery_path` is absent, `final_readiness_check.py` defaults to the nearest parent outside common work folders such as `work/` and `pdf-md-proofread/`.
 - `final_readiness_check.py` prints `READY`.
 - `run_state.json` says `delivery_status: "ready"`.
 - `final_readiness_report.json` says `verdict: "READY"`.
+- `final_independent_audit_report.json` says `verdict: "PASS"`.
 
 Use this command for the final gate:
 
@@ -187,7 +190,7 @@ Use this command for the final gate:
 python scripts/final_readiness_check.py --workdir "<workdir>" --pdf "<source.pdf>" --md "<paper.corrected.md>"
 ```
 
-It runs the validator, runs `encoding_guard.py`, checks the final delivery copy, refreshes `run_state.json`, writes `final_readiness_report.json`, and reports blockers. If readiness fails, treat `final_readiness_report.json`, `ready_blockers`, and `next_action` as the continuation plan.
+It runs the validator, runs `encoding_guard.py`, runs `final_independent_audit.py`, checks the final delivery copy, refreshes `run_state.json`, writes `final_readiness_report.json`, and reports blockers. If readiness fails, treat `final_readiness_report.json`, `final_independent_audit_report.json`, `ready_blockers`, and `next_action` as the continuation plan.
 
 For ordinary repair rounds before final delivery, prefer:
 
@@ -195,7 +198,7 @@ For ordinary repair rounds before final delivery, prefer:
 python scripts/run_validation_round.py --workdir "<workdir>" --pdf "<source.pdf>" --md "<paper.corrected.md>"
 ```
 
-It captures validator output in `validation_round_report.json` and defaults to exit code 0 so a `NOT READY` verdict is not mistaken for a crashed tool.
+It captures validator and independent-audit output in `validation_round_report.json` and defaults to exit code 0 so a `FAIL` or `NOT READY` verdict is not mistaken for a crashed tool.
 
 By default, `NOT READY` is reported in stdout and `final_readiness_report.json` without treating the tool as crashed. Use `--strict-exit` only for CI-style automation that needs a nonzero exit code on `NOT READY`.
 

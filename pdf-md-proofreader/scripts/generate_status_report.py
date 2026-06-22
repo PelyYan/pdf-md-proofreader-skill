@@ -47,6 +47,7 @@ def generate_report(workdir: Path) -> dict[str, Any]:
     task_doctor = read_json_if_exists(workdir / "task_doctor_report.json")
     validation_round = read_json_if_exists(workdir / "validation_round_report.json")
     encoding_guard = read_json_if_exists(workdir / "encoding_guard_report.json")
+    independent_audit = read_json_if_exists(workdir / "final_independent_audit_report.json")
     ready_blockers = run_state.get("ready_blockers")
     if not isinstance(ready_blockers, list):
         ready_blockers = []
@@ -76,6 +77,12 @@ def generate_report(workdir: Path) -> dict[str, Any]:
         "task_doctor": task_doctor,
         "validation_round": validation_round,
         "encoding_guard": encoding_guard,
+        "independent_audit": independent_audit,
+        "json_read_errors": [
+            item
+            for item in [final_readiness, task_doctor, validation_round, encoding_guard, independent_audit]
+            if isinstance(item, dict) and item.get("_read_error")
+        ],
     }
     return report
 
@@ -106,6 +113,11 @@ def write_markdown(path: Path, report: dict[str, Any]) -> None:
         for blocker in report["ready_blockers"][:20]:
             lines.append(f"- {blocker}")
         lines.append("")
+    if report.get("json_read_errors"):
+        lines.extend(["## JSON Read Errors", ""])
+        for item in report["json_read_errors"][:10]:
+            lines.append(f"- `{item.get('_path')}`: {item.get('_read_error')}")
+        lines.append("")
     if report.get("next_unit"):
         lines.extend(["## Next Unit", "", f"- {check_run_state.unit_label(report['next_unit'])}", ""])
     if report.get("blocked_unit_examples"):
@@ -125,6 +137,18 @@ def write_markdown(path: Path, report: dict[str, Any]) -> None:
         blockers = final_readiness.get("blockers") or []
         if blockers:
             lines.append(f"- Blockers: `{len(blockers)}`")
+        lines.append("")
+    independent_audit = report.get("independent_audit")
+    if isinstance(independent_audit, dict):
+        lines.extend(["## Last Independent Audit", ""])
+        lines.append(f"- Verdict: `{independent_audit.get('verdict')}`")
+        audit_blockers = independent_audit.get("blockers") or []
+        if audit_blockers:
+            lines.append(f"- Blockers: `{len(audit_blockers)}`")
+            for blocker in audit_blockers[:10]:
+                if isinstance(blocker, dict):
+                    line = f" line {blocker.get('md_line')}" if blocker.get("md_line") else ""
+                    lines.append(f"- {blocker.get('category', 'audit')}{line}: {blocker.get('message', '')}")
         lines.append("")
     lines.extend(
         [

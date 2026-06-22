@@ -246,8 +246,10 @@ Passing standard:
 - Footnote endnote hard gate passed.
 - Reading-order hard gate passed with `reading_order_gate: true`, or explicitly marked not applicable with `reading_order_gate: "not_applicable"` and a non-empty `reading_order_not_applicable_reason`.
 - Linear assembly hard gate passed for pages with footnotes/formulas/table interruptions.
-- Before the final readiness run, `scorecard.json` hard gates are set to the main agent's verified final claims, including `validator_gate: true`; `final_readiness_check.py` runs the validator and checks those claims against the ledgers and Markdown.
+- Independent final audit hard gates passed: `latex_artifact_gate`, `figure_caption_sequence_gate`, `formula_residual_gate`, `reference_entry_gate`, and `independent_audit_gate`.
+- Before the final readiness run, `scorecard.json` hard gates are set to the main agent's verified final claims, including `validator_gate: true`; `final_readiness_check.py` runs the validator and independent audit, then checks those claims against the ledgers and Markdown.
 - `python scripts/final_readiness_check.py --workdir "<workdir>" --pdf "<source.pdf>" --md "<paper.corrected.md>"` printed `READY`.
+- `final_independent_audit_report.json` says `verdict: "PASS"`.
 - `scorecard.json` category `awarded` values sum to `score`, the category `points` values sum to 100, and `total_score` matches `score` when present.
 
 ### Step 6: Repeat Until Threshold

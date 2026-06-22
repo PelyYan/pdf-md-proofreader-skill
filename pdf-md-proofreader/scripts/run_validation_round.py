@@ -39,7 +39,7 @@ def newest_corrected_md(workdir: Path) -> Path | None:
 
 def run_validator(workdir: Path, pdf: Path, md: Path) -> dict[str, Any]:
     cmd = [
-        sys.executable,
+        check_run_state.PYTHON_EXECUTABLE,
         str(SCRIPT_DIR / "validate_corrected_md.py"),
         "--pdf",
         str(pdf),
@@ -62,6 +62,46 @@ def run_validator(workdir: Path, pdf: Path, md: Path) -> dict[str, Any]:
     }
 
 
+def run_independent_audit(workdir: Path, pdf: Path, md: Path) -> dict[str, Any]:
+    cmd = [
+        check_run_state.PYTHON_EXECUTABLE,
+        str(SCRIPT_DIR / "final_independent_audit.py"),
+        "--workdir",
+        str(workdir),
+        "--pdf",
+        str(pdf),
+        "--md",
+        str(md),
+        "--ledger",
+        str(workdir / "review_ledgers.json"),
+    ]
+    proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    report_path = workdir / "final_independent_audit_report.json"
+    blockers: list[str] = []
+    passed = False
+    if report_path.exists():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+            passed = bool(report.get("passed")) and report.get("verdict") == "PASS"
+            blockers = [
+                f"{item.get('category', 'audit')}: {item.get('message', '')}".strip()
+                for item in report.get("blockers", [])
+                if isinstance(item, dict)
+            ]
+        except Exception as exc:
+            blockers = [f"Could not parse final_independent_audit_report.json: {exc}"]
+    else:
+        blockers = ["final_independent_audit.py did not write final_independent_audit_report.json"]
+    return {
+        "command": cmd,
+        "exit_code": proc.returncode,
+        "stdout": proc.stdout.splitlines(),
+        "stderr": proc.stderr.splitlines(),
+        "passed": passed,
+        "blockers": blockers,
+    }
+
+
 def blocker_lines(validator: dict[str, Any]) -> list[str]:
     lines = []
     for line in [*validator.get("stdout", []), *validator.get("stderr", [])]:
@@ -69,7 +109,16 @@ def blocker_lines(validator: dict[str, Any]) -> list[str]:
         if stripped.startswith("- "):
             lines.append(stripped[2:])
             continue
-        if stripped.startswith(("FAIL:", "WARN:", "ERROR:")):
+        if stripped.startswith(("FAIL:", "ERROR:")):
+            lines.append(stripped)
+    return lines
+
+
+def warning_lines(validator: dict[str, Any]) -> list[str]:
+    lines = []
+    for line in [*validator.get("stdout", []), *validator.get("stderr", [])]:
+        stripped = str(line).strip()
+        if stripped.startswith("WARN:"):
             lines.append(stripped)
     return lines
 
@@ -88,13 +137,21 @@ def previous_no_progress_count(workdir: Path, blockers: list[str]) -> int:
     return 0
 
 
-def update_run_state(workdir: Path, validator: dict[str, Any], blockers: list[str], no_progress_rounds: int) -> None:
+def update_run_state(
+    workdir: Path,
+    validator: dict[str, Any],
+    independent_audit: dict[str, Any],
+    blockers: list[str],
+    no_progress_rounds: int,
+    pdf: Path,
+    md: Path,
+) -> None:
     run_state, progress, issue_ledger, scorecard = check_run_state.load_state(workdir)
     units = progress.get("units", [])
     progress_summary = check_run_state.unit_status_summary(units if isinstance(units, list) else [])
     run_state["validator_passed"] = bool(validator.get("passed"))
     run_state["last_validation_at"] = utc_now()
-    if validator.get("passed"):
+    if validator.get("passed") and independent_audit.get("passed"):
         run_state = check_run_state.update_run_state(workdir, run_state, progress_summary, issue_ledger, scorecard)
     else:
         run_state["delivery_status"] = "not_ready"
@@ -102,10 +159,11 @@ def update_run_state(workdir: Path, validator: dict[str, Any], blockers: list[st
         if no_progress_rounds >= 2:
             run_state["current_phase"] = "needs_user_visible_status"
             run_state["next_action"] = "Validation blockers did not improve for two rounds. Generate status_report.md and report blockers before continuing."
-            run_state["next_command"] = {"kind": "generate_status_report", "script": "scripts/generate_status_report.py"}
+            run_state["next_command"] = check_run_state.script_command("generate_status_report", "scripts/generate_status_report.py", workdir)
         else:
-            run_state["next_action"] = "Fix validation blockers listed in validation_round_report.json, then rerun run_validation_round.py."
-            run_state["next_command"] = {"kind": "validation_repair", "script": "scripts/run_validation_round.py"}
+            run_state["next_action"] = "Fix validation or independent-audit blockers listed in validation_round_report.json, then rerun run_validation_round.py."
+            run_state["next_command"] = check_run_state.script_command("validation_repair", "scripts/run_validation_round.py", workdir, pdf=pdf, md=md)
+        check_run_state.refresh_run_state_metadata(run_state, str(run_state.get("current_phase") or "validation_repair"))
         run_state["validation_blockers"] = blockers
         run_state["no_progress_rounds"] = no_progress_rounds
         atomic_write_json(workdir / "run_state.json", run_state)
@@ -116,11 +174,12 @@ def write_summary(path: Path, report: dict[str, Any]) -> None:
     lines = [
         "# Validation Round Summary",
         "",
-        f"- Verdict: `{'PASS' if report['validator']['passed'] else 'FAIL'}`",
+        f"- Verdict: `{'PASS' if report['passed'] else 'FAIL'}`",
         f"- Workdir: `{report['workdir']}`",
         f"- PDF: `{report['pdf']}`",
         f"- Markdown: `{report['md']}`",
         f"- Blockers: `{len(report['blockers'])}`",
+        f"- Warnings: `{len(report.get('warnings') or [])}`",
         f"- No-progress rounds: `{report['no_progress_rounds']}`",
         "",
     ]
@@ -128,6 +187,11 @@ def write_summary(path: Path, report: dict[str, Any]) -> None:
         lines.extend(["## Blockers", ""])
         for blocker in report["blockers"][:50]:
             lines.append(f"- {blocker}")
+        lines.append("")
+    if report.get("warnings"):
+        lines.extend(["## Warnings", ""])
+        for warning in report["warnings"][:50]:
+            lines.append(f"- {warning}")
         lines.append("")
     lines.extend(
         [
@@ -156,31 +220,44 @@ def main() -> int:
     md = resolve_path(md_candidate, "corrected Markdown")
 
     validator = run_validator(workdir, pdf, md)
+    independent_audit = run_independent_audit(workdir, pdf, md)
     blockers = blocker_lines(validator)
+    warnings = warning_lines(validator)
+    if not independent_audit.get("passed"):
+        blockers.extend(independent_audit.get("blockers") or ["final_independent_audit.py failed"])
+    blockers = list(dict.fromkeys(blockers))
     no_progress = previous_no_progress_count(workdir, blockers)
+    passed = bool(validator.get("passed")) and bool(independent_audit.get("passed"))
     report = {
         "version": REPORT_VERSION,
         "generated_at": utc_now(),
         "workdir": str(workdir),
         "pdf": str(pdf),
         "md": str(md),
+        "passed": passed,
         "validator": validator,
+        "independent_audit": independent_audit,
         "blockers": blockers,
+        "warnings": warnings,
         "no_progress_rounds": no_progress,
     }
     atomic_write_json(workdir / "validation_round_report.json", report)
     write_summary(workdir / "validation_round_summary.md", report)
-    update_run_state(workdir, validator, blockers, no_progress)
+    update_run_state(workdir, validator, independent_audit, blockers, no_progress, pdf, md)
 
-    print("PASS" if validator["passed"] else "FAIL")
+    print("PASS" if passed else "FAIL")
     if blockers:
         print("Blockers:")
         for blocker in blockers[:50]:
             print(f"- {blocker}")
+    if warnings:
+        print("Warnings:")
+        for warning in warnings[:50]:
+            print(f"- {warning}")
     print(f"Report: {workdir / 'validation_round_report.json'}")
     if no_progress >= 2:
         print("No-progress limit reached. Generate status_report.md and report to the user before continuing.")
-    return 1 if args.strict_exit and not validator["passed"] else 0
+    return 1 if args.strict_exit and not passed else 0
 
 
 if __name__ == "__main__":

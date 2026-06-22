@@ -3,14 +3,21 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from _atomic_io import atomic_write_json
 
 
 NORMALIZER_VERSION = "1.0"
+FOOTNOTE_MARKER_CHARS = r"0-9A-Za-z*\u2460-\u24FF\uFF10-\uFF19"
+FOOTNOTE_MARKER_PATTERN = rf"[{FOOTNOTE_MARKER_CHARS}]+"
 
 
 def utc_now() -> str:
@@ -102,6 +109,13 @@ def append_note(existing: Any, note: str) -> str:
     return f"{base} {note}"
 
 
+def page_image(workdir: Path, page_no: int | None) -> str:
+    if not page_no:
+        return ""
+    candidate = workdir / "pages" / f"page_{page_no:04d}.png"
+    return str(candidate) if candidate.exists() else ""
+
+
 def markdown_table_lines(lines: list[str]) -> set[int]:
     table_lines: set[int] = set()
     in_html_table = False
@@ -140,11 +154,11 @@ def footnote_marker_locations(md_text: str) -> dict[str, list[int]]:
     for line_no, line in enumerate(lines, 1):
         if line_no in skipped_lines:
             continue
-        for match in re.finditer(r"<sup>\s*([0-9A-Za-z*]+)\s*</sup>|\[\^([^\]]+)\]", line):
+        for match in re.finditer(rf"<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>|\[\^([^\]]+)\]", line):
             marker = (match.group(1) or match.group(2) or "").strip()
-            if marker.isdigit():
+            if marker:
                 locations.setdefault(marker, []).append(line_no)
-    return {marker: sorted(set(lines)) for marker, lines in locations.items()}
+    return {marker: sorted(set(line_nos)) for marker, line_nos in locations.items()}
 
 
 def normalize_formula_ledger(ledger: dict[str, Any], md_text: str) -> dict[str, Any]:
@@ -315,6 +329,132 @@ def normalize_footnote_ledger(ledger: dict[str, Any], md_text: str) -> dict[str,
     return {"changed_footnote_entries": changed_entries, "warnings": warnings, "footnote_ledger_count": len(entries)}
 
 
+def normalize_reading_order_ledger(ledger: dict[str, Any], workdir: Path) -> dict[str, Any]:
+    entries = ledger.get("reading_order_ledger")
+    if not isinstance(entries, list):
+        entries = []
+        ledger["reading_order_ledger"] = entries
+    changed_entries: list[str] = []
+    warnings: list[str] = []
+    try:
+        page_count = int(ledger.get("pdf_page_count") or 0)
+    except Exception:
+        page_count = 0
+    existing_pages: set[int] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        before = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+        entry.setdefault("page", idx + 1)
+        try:
+            page_no = int(entry.get("page"))
+            existing_pages.add(page_no)
+        except Exception:
+            page_no = None
+            warnings.append(f"reading_order_ledger entry {idx + 1}: invalid page value.")
+        entry.setdefault("layout_classification", "unknown")
+        entry.setdefault("candidate_text_file", "")
+        entry.setdefault("rendered_page_image", page_image(workdir, page_no) if page_no else "")
+        entry.setdefault("requires_visual_verification", False)
+        entry.setdefault("used_for_final_assembly", False)
+        entry.setdefault("final_md_line_range", "")
+        entry.setdefault("visual_checked_by_main_agent", False)
+        entry.setdefault("footnotes_checked", False)
+        entry.setdefault("cross_column_objects_checked", False)
+        entry.setdefault("headers_footers_removed", False)
+        entry.setdefault("verification_status", "not_applicable")
+        entry.setdefault("notes", "")
+        after = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+        if after != before:
+            changed_entries.append(str(entry.get("page", idx + 1)))
+    for page_no in range(1, page_count + 1):
+        if page_no in existing_pages:
+            continue
+        entry = {
+            "page": page_no,
+            "layout_classification": "unknown",
+            "candidate_text_file": "",
+            "rendered_page_image": page_image(workdir, page_no),
+            "requires_visual_verification": False,
+            "used_for_final_assembly": False,
+            "final_md_line_range": "",
+            "visual_checked_by_main_agent": False,
+            "footnotes_checked": False,
+            "cross_column_objects_checked": False,
+            "headers_footers_removed": False,
+            "verification_status": "not_applicable",
+            "notes": "Added by normalize_review_ledgers.py; mark verified only after visual page-order checks when required.",
+        }
+        entries.append(entry)
+        changed_entries.append(str(page_no))
+    return {"changed_reading_order_entries": changed_entries, "warnings": warnings, "reading_order_ledger_count": len(entries)}
+
+
+def normalize_source_anomaly_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
+    entries = ledger.get("source_anomaly_ledger")
+    if not isinstance(entries, list):
+        entries = []
+        ledger["source_anomaly_ledger"] = entries
+    changed_entries: list[str] = []
+    warnings: list[str] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        before = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+        entry.setdefault("id", f"SA{idx + 1:03d}")
+        entry.setdefault("candidate_text", "")
+        entry.setdefault("final_md_line", "")
+        entry.setdefault("final_md_excerpt", "")
+        entry.setdefault("pdf_page", None)
+        entry.setdefault("pdf_page_image", "")
+        entry.setdefault("rendered_page_image", "")
+        entry.setdefault("keep_in_final", False)
+        entry.setdefault("visual_checked_by_main_agent", False)
+        entry.setdefault("notes", "")
+        if entry.get("keep_in_final") is True and entry.get("visual_checked_by_main_agent") is not True:
+            warnings.append(f"{entry.get('id')}: keep_in_final=true but visual_checked_by_main_agent is not true.")
+        after = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+        if after != before:
+            changed_entries.append(str(entry.get("id", f"SA{idx + 1:03d}")))
+    return {"changed_source_anomaly_entries": changed_entries, "warnings": warnings, "source_anomaly_ledger_count": len(entries)}
+
+
+def normalize_scorecard(workdir: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    scorecard_path = workdir / "scorecard.json"
+    if not scorecard_path.exists():
+        return {"scorecard_normalized": False, "changed_scorecard_gates": [], "warnings": ["scorecard.json is missing."]}
+    scorecard = read_json(scorecard_path)
+    gates = scorecard.get("hard_gates")
+    if not isinstance(gates, dict):
+        gates = {}
+        scorecard["hard_gates"] = gates
+    required_new_gates = [
+        "formula_gate",
+        "formula_explanation_gate",
+        "table_gate",
+        "table_evidence_gate",
+        "footnote_gate",
+        "footnote_endnote_gate",
+        "reading_order_gate",
+        "linear_assembly_gate",
+        "latex_artifact_gate",
+        "figure_caption_sequence_gate",
+        "formula_residual_gate",
+        "reference_entry_gate",
+        "independent_audit_gate",
+        "issue_gate",
+        "validator_gate",
+    ]
+    changed: list[str] = []
+    for gate in required_new_gates:
+        if gate not in gates:
+            gates[gate] = False
+            changed.append(gate)
+    if changed and not dry_run:
+        atomic_write_json(scorecard_path, scorecard)
+    return {"scorecard_normalized": True, "changed_scorecard_gates": changed, "warnings": []}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Normalize review_ledgers.json after skill schema updates and add formula explanation candidates."
@@ -340,17 +480,26 @@ def main() -> int:
     table_report = normalize_table_ledger(ledger)
     figure_report = normalize_figure_ledger(ledger)
     footnote_report = normalize_footnote_ledger(ledger, md_text)
+    reading_order_report = normalize_reading_order_ledger(ledger, workdir)
+    source_anomaly_report = normalize_source_anomaly_ledger(ledger)
+    scorecard_report = normalize_scorecard(workdir, dry_run=args.dry_run)
     warnings = [
         *formula_report.get("warnings", []),
         *table_report.get("warnings", []),
         *figure_report.get("warnings", []),
         *footnote_report.get("warnings", []),
+        *reading_order_report.get("warnings", []),
+        *source_anomaly_report.get("warnings", []),
+        *scorecard_report.get("warnings", []),
     ]
     report = {
         **formula_report,
         **table_report,
         **figure_report,
         **footnote_report,
+        **reading_order_report,
+        **source_anomaly_report,
+        **scorecard_report,
         "warnings": warnings,
     }
     report.update(

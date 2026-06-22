@@ -1,19 +1,37 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import check_run_state
 from _atomic_io import atomic_write_json, atomic_write_text
 
 
 STATE_VERSION = "1.0"
 REFERENCE_HEADING_EXACT = {"references", "bibliography", "\u53c2\u8003\u6587\u732e"}
 REFERENCE_HEADING_RE = re.compile(r"^#{1,6}\s*(references|bibliography|\u53c2\u8003\u6587\u732e)\b", re.I)
+ENDNOTE_HEADING_RE = re.compile(r"^#{1,6}\s*(footnotes?|endnotes?|notes?|\u811a\u6ce8|\u6ce8\u91ca)\b", re.I)
+FOOTNOTE_MARKER_CHARS = r"0-9A-Za-z*\u2460-\u24FF\uFF10-\uFF19"
+FOOTNOTE_MARKER_PATTERN = rf"[{FOOTNOTE_MARKER_CHARS}]+"
+ENCLOSED_FOOTNOTE_MARKER_PATTERN = r"[\u2460-\u24FF]"
 REFERENCE_ENTRY_START_RE = re.compile(r"^(?:[-*]\s+|\[\d+\]\s*|\d{1,4}[\.)]\s+)")
+ENDNOTE_LINE_MARKER_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?"
+    rf"(?:<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>"
+    r"|\[\^([^\]]+)\]\s*:?"
+    rf"|\[({FOOTNOTE_MARKER_PATTERN})\]\s*"
+    rf"|({FOOTNOTE_MARKER_PATTERN})[\.)\u3001\uff0e:：]"
+    rf"|({ENCLOSED_FOOTNOTE_MARKER_PATTERN}{{1,4}}))\s+",
+    re.I,
+)
 TABLE_NOTE_RE = re.compile(
     r"^(?:notes?|note|source|sources|\u6ce8|\u8868\u6ce8|\u8bf4\u660e)\s*[:\uff1a]",
     re.I,
@@ -104,6 +122,23 @@ def line_in_ranges(line_no: int, ranges: list[tuple[int, int]]) -> bool:
     return any(start <= line_no <= end for start, end in ranges)
 
 
+def endnote_section(lines: list[str]) -> tuple[int | None, int | None]:
+    start: int | None = None
+    end: int | None = None
+    for line_no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        lowered = stripped.lower()
+        if start is None and ENDNOTE_HEADING_RE.match(stripped):
+            start = line_no
+            end = len(lines)
+            continue
+        if start is not None and line_no > start:
+            if REFERENCE_HEADING_RE.match(stripped) or lowered in REFERENCE_HEADING_EXACT:
+                end = line_no - 1
+                break
+    return start, end
+
+
 def line_after_table(line_no: int, ranges: list[tuple[int, int]], max_after: int = 12) -> bool:
     return any(end < line_no <= end + max_after for _start, end in ranges)
 
@@ -119,7 +154,7 @@ def footnote_location_for_line(line_no: int, line: str, table_ranges: list[tuple
     if line_in_ranges(line_no, table_ranges) or line_looks_like_table_note(line):
         return "table_note"
     if line_after_table(line_no, table_ranges) and re.match(
-        r"\s*(?:<p[^>]*>\s*)?(?:<sup>\s*[0-9A-Za-z*]+\s*</sup>|\[\^[^\]]+\])\s*:?\s+",
+        rf"\s*(?:<p[^>]*>\s*)?(?:<sup>\s*{FOOTNOTE_MARKER_PATTERN}\s*</sup>|\[\^[^\]]+\])\s*:?\s+",
         line,
         re.I,
     ):
@@ -135,6 +170,29 @@ TABLE_LABEL_RE = re.compile(
 
 
 def table_caption_before_with_line(lines: list[str], start_line: int) -> tuple[str, int | None]:
+    def is_caption_boundary(raw: str, clean: str) -> bool:
+        if not clean:
+            return True
+        if raw.startswith("|"):
+            return True
+        if re.search(r"<table\b|</table>", raw, re.I):
+            return True
+        if raw.startswith(("#", "$$", "```", "~~~")):
+            return True
+        if re.match(r"^\s*(?:[-*_]\s*){3,}$", raw):
+            return True
+        if re.match(r"^\s*(?:[-*+]\s+|\d{1,3}[\.)]\s+)", raw):
+            return True
+        if TABLE_LABEL_RE.search(clean) or FIGURE_LABEL_RE.match(clean):
+            return True
+        if line_looks_like_table_note(clean):
+            return True
+        if clean.startswith("("):
+            return True
+        if re.search(r"\\tag\{|\$\$|\\begin\{|\\end\{|\\frac|\\sum|\\prod|\\int", clean):
+            return True
+        return False
+
     for idx in range(start_line - 2, max(-1, start_line - 46), -1):
         if idx < len(lines):
             line = lines[idx].strip()
@@ -144,16 +202,7 @@ def table_caption_before_with_line(lines: list[str], start_line: int) -> tuple[s
                 for follow_idx in range(idx + 1, max(idx + 1, start_line - 1)):
                     follow = lines[follow_idx].strip()
                     follow_clean = " ".join(re.sub(r"<[^>]+>", " ", follow).split())
-                    if not follow_clean:
-                        continue
-                    if (
-                        follow.startswith("|")
-                        or re.search(r"<table\b|</table>", follow, re.I)
-                        or TABLE_LABEL_RE.search(follow_clean)
-                        or FIGURE_LABEL_RE.match(follow_clean)
-                        or line_looks_like_table_note(follow_clean)
-                        or follow_clean.startswith("(")
-                    ):
+                    if is_caption_boundary(follow, follow_clean):
                         break
                     if len(parts) < 3:
                         parts.append(follow_clean)
@@ -566,56 +615,137 @@ def build_figure_ledger(md: str) -> list[dict[str, Any]]:
 
 
 def build_footnote_ledger(md: str) -> list[dict[str, Any]]:
-    entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, int, int]] = set()
     lines = md.splitlines()
     table_ranges = table_line_ranges(md)
+    end_start, end_end = endnote_section(lines)
+    regular_entries: dict[str, dict[str, Any]] = {}
+    regular_order: list[str] = []
+    table_entries: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int, str]] = set()
     patterns = [
-        (r"<sup>\s*([0-9A-Za-z*]+)\s*</sup>", "html_sup"),
+        (rf"<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>", "html_sup"),
         (r"\[\^([^\]]+)\]", "markdown_footnote"),
     ]
+
+    def in_endnotes(line_no: int) -> bool:
+        return bool(end_start and end_end and end_start < line_no <= end_end)
+
+    def new_entry(
+        marker: str,
+        marker_style: str,
+        line_no: int | None,
+        marker_text: str,
+        footnote_location: str,
+    ) -> dict[str, Any]:
+        is_table_note = footnote_location == "table_note"
+        return {
+            "id": "",
+            "marker": marker,
+            "marker_style": marker_style,
+            "draft_md_line": line_no,
+            "body_marker_md_line": line_no if line_no and not is_table_note else None,
+            "body_marker_md_lines": [line_no] if line_no and not is_table_note else [],
+            "allow_multiple_body_markers": False,
+            "pdf_page": None,
+            "pdf_footnote_page": None,
+            "pdf_footnote_location": footnote_location,
+            "pdf_page_image": "",
+            "final_marker_text": marker_text,
+            "footnote_text_location": "",
+            "final_note_section": "table_note" if is_table_note else "Footnotes",
+            "final_note_md_line": None,
+            "moved_to_endnotes": False,
+            "marker_verified": False,
+            "text_verified": False,
+            "visual_checked_by_main_agent": False,
+            "verification_status": "unverified",
+            "notes": (
+                "Table-note marker candidate. Verify it against the rendered PDF page and keep the note with the table."
+                if is_table_note
+                else "Verify the body marker against the rendered PDF page. Move body footnote text to a Footnotes/Notes section before References unless the user explicitly requests page-local notes."
+            ),
+        }
+
+    def regular_entry(
+        marker: str,
+        marker_style: str,
+        line_no: int,
+        marker_text: str,
+        *,
+        is_endnote_line: bool,
+    ) -> dict[str, Any]:
+        if marker not in regular_entries:
+            regular_entries[marker] = new_entry(
+                marker,
+                marker_style,
+                None if is_endnote_line else line_no,
+                marker_text,
+                "unknown",
+            )
+            regular_order.append(marker)
+        entry = regular_entries[marker]
+        if not entry.get("final_marker_text"):
+            entry["final_marker_text"] = marker_text
+        if not entry.get("marker_style"):
+            entry["marker_style"] = marker_style
+        return entry
+
+    def record_marker(marker: str, marker_style: str, line_no: int, marker_text: str, offset: int, *, source: str) -> None:
+        if not marker:
+            return
+        key = (marker, line_no, offset, source)
+        if key in seen:
+            return
+        seen.add(key)
+        line_text = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+        is_endnote_line = in_endnotes(line_no)
+        footnote_location = "unknown" if is_endnote_line else footnote_location_for_line(line_no, line_text, table_ranges)
+        if not is_endnote_line and footnote_location == "table_note":
+            table_entries.append(new_entry(marker, marker_style, line_no, marker_text, "table_note"))
+            return
+        entry = regular_entry(marker, marker_style, line_no, marker_text, is_endnote_line=is_endnote_line)
+        if is_endnote_line:
+            entry["final_note_md_line"] = line_no
+            entry["footnote_text_location"] = str(line_no)
+            entry["moved_to_endnotes"] = True
+            if source == "endnote_line":
+                entry["final_marker_text"] = marker_text
+        else:
+            body_lines = [int(item) for item in entry.get("body_marker_md_lines", []) if item]
+            body_lines.append(line_no)
+            body_lines = sorted(set(body_lines))
+            entry["body_marker_md_lines"] = body_lines
+            entry["body_marker_md_line"] = body_lines[0]
+            entry["draft_md_line"] = entry.get("draft_md_line") or line_no
+
     for pattern, marker_style in patterns:
         for match in re.finditer(pattern, md):
             marker = match.group(1).strip()
             line_no = line_number_for_offset(md, match.start())
-            key = (marker, line_no, match.start())
-            if key in seen:
+            record_marker(marker, marker_style, line_no, match.group(0), match.start(), source=marker_style)
+
+    if end_start and end_end:
+        for line_no in range(end_start + 1, end_end + 1):
+            line = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+            match = ENDNOTE_LINE_MARKER_RE.match(line)
+            if not match:
                 continue
-            seen.add(key)
-            line_text = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
-            footnote_location = footnote_location_for_line(line_no, line_text, table_ranges)
-            entries.append(
-                {
-                    "id": f"FN{len(entries) + 1:03d}",
-                    "marker": marker,
-                    "marker_style": marker_style,
-                    "draft_md_line": line_no,
-                    "body_marker_md_line": line_no,
-                    "pdf_page": None,
-                    "pdf_footnote_page": None,
-                    "pdf_footnote_location": footnote_location,
-                    "pdf_page_image": "",
-                    "final_marker_text": match.group(0),
-                    "footnote_text_location": "",
-                    "final_note_section": "table_note" if footnote_location == "table_note" else "Footnotes",
-                    "final_note_md_line": None,
-                    "moved_to_endnotes": False,
-                    "marker_verified": False,
-                    "text_verified": False,
-                    "visual_checked_by_main_agent": False,
-                    "verification_status": "unverified",
-                    "notes": (
-                        "Table-note marker candidate. Verify it against the rendered PDF page and keep the note with the table."
-                        if footnote_location == "table_note"
-                        else "Verify the body marker against the rendered PDF page. Move body footnote text to a Footnotes/Notes section before References unless the user explicitly requests page-local notes."
-                    ),
-                }
-            )
+            marker = next((group for group in match.groups() if group), "").strip()
+            record_marker(marker, "endnote_line", line_no, match.group(0).strip(), 0, source="endnote_line")
+
+    entries = [regular_entries[marker] for marker in regular_order] + table_entries
+    for idx, entry in enumerate(entries, 1):
+        entry["id"] = f"FN{idx:03d}"
+
     marker_lines: dict[str, list[int]] = {}
     for entry in entries:
         marker = str(entry.get("marker") or "").strip()
-        if marker.isdigit() and str(entry.get("pdf_footnote_location") or "").strip().lower() != "table_note":
-            marker_lines.setdefault(marker, []).append(int(entry.get("body_marker_md_line") or entry.get("draft_md_line") or 0))
+        if marker and str(entry.get("pdf_footnote_location") or "").strip().lower() != "table_note":
+            for line in entry.get("body_marker_md_lines") or []:
+                try:
+                    marker_lines.setdefault(marker, []).append(int(line))
+                except Exception:
+                    continue
     for entry in entries:
         marker = str(entry.get("marker") or "").strip()
         lines_for_marker = sorted({line for line in marker_lines.get(marker, []) if line > 0})
@@ -627,7 +757,24 @@ def build_footnote_ledger(md: str) -> list[dict[str, Any]]:
                 + " Duplicate body marker candidate: verify against the PDF before setting allow_multiple_body_markers=true."
             ).strip()
         else:
-            entry.setdefault("body_marker_md_lines", [entry.get("body_marker_md_line")] if entry.get("body_marker_md_line") else [])
+            clean_lines: list[int] = []
+            for item in entry.get("body_marker_md_lines") or []:
+                try:
+                    value = int(item)
+                except Exception:
+                    continue
+                if value > 0:
+                    clean_lines.append(value)
+            if not clean_lines and entry.get("body_marker_md_line"):
+                try:
+                    value = int(entry.get("body_marker_md_line"))
+                    if value > 0:
+                        clean_lines.append(value)
+                except Exception:
+                    pass
+            clean_lines = sorted(set(clean_lines))
+            entry["body_marker_md_lines"] = clean_lines
+            entry["body_marker_md_line"] = clean_lines[0] if clean_lines else None
             entry.setdefault("allow_multiple_body_markers", False)
     return entries
 
@@ -716,6 +863,11 @@ def initial_scorecard() -> dict[str, Any]:
             "footnote_endnote_gate": False,
             "reading_order_gate": False,
             "linear_assembly_gate": False,
+            "latex_artifact_gate": False,
+            "figure_caption_sequence_gate": False,
+            "formula_residual_gate": False,
+            "reference_entry_gate": False,
+            "independent_audit_gate": False,
             "issue_gate": False,
             "validator_gate": False,
         },
@@ -764,9 +916,15 @@ def find_reference_section(lines: list[str]) -> tuple[int, int] | None:
 
     fallback_start: int | None = None
     for idx in range(len(lines)):
-        window = [line.strip() for line in lines[idx : min(len(lines), idx + 25)] if line.strip()]
-        if sum(1 for line in window if REFERENCE_ENTRY_START_RE.match(line)) >= 3:
-            fallback_start = idx
+        window = [
+            (line_no, line.strip())
+            for line_no, line in enumerate(lines[idx : min(len(lines), idx + 25)], idx)
+            if line.strip()
+        ]
+        entry_lines = [line_no for line_no, line in window if REFERENCE_ENTRY_START_RE.match(line)]
+        if len(entry_lines) >= 3:
+            fallback_start = entry_lines[0]
+            break
     if fallback_start is not None:
         return fallback_start, len(lines)
     return None
@@ -831,7 +989,7 @@ def build_progress_ledger(ledgers: dict[str, Any], md_path: Path) -> dict[str, A
     for page_no in range(1, int(page_count) + 1):
         units.append(progress_unit(f"body_page_{page_no:04d}", "body_page", pdf_pages=[page_no]))
 
-    for entry in ledgers.get("reading_order_ledger") or []:
+    for idx, entry in enumerate(ledgers.get("reading_order_ledger") or [], 1):
         page_no = entry.get("page")
         try:
             page_int = int(page_no)
@@ -843,7 +1001,7 @@ def build_progress_ledger(ledgers: dict[str, Any], md_path: Path) -> dict[str, A
             continue
         units.append(
             progress_unit(
-                f"reading_order_page_{page_int:04d}" if page_int else f"reading_order_page_{page_no or 'unknown'}",
+                f"reading_order_page_{page_int:04d}" if page_int else f"reading_order_page_unknown_{idx:03d}",
                 "reading_order",
                 pdf_pages=[page_int] if page_int else [],
                 status="verified" if status == "verified" else "pending",
@@ -962,7 +1120,7 @@ def initial_run_state(
     final_delivery_path: Path,
 ) -> dict[str, Any]:
     now = utc_now()
-    return {
+    run_state = {
         "version": STATE_VERSION,
         "pdf": str(pdf_path),
         "draft_md": str(md_path),
@@ -986,6 +1144,13 @@ def initial_run_state(
             "resume_note": str(out_dir / "resume_note.md"),
         },
     }
+    check_run_state.refresh_run_state_metadata(run_state, "initialized")
+    run_state["next_command"] = check_run_state.script_command(
+        "check_run_state",
+        "scripts/check_run_state.py",
+        out_dir,
+    )
+    return run_state
 
 
 def corrected_md_path(pdf_path: Path, out_dir: Path) -> Path:
@@ -1030,6 +1195,7 @@ def main() -> None:
     corrected_status = initialize_corrected_md(args.md, corrected_md)
     progress = build_progress_ledger(ledgers, args.md)
     paper_dir = args.paper_dir or args.out
+    paper_dir.mkdir(parents=True, exist_ok=True)
     final_delivery_path = paper_dir / f"{args.pdf.stem}.corrected.md"
     run_state = initial_run_state(args.pdf, args.md, args.out, corrected_md, final_delivery_path)
     atomic_write_json(args.out / "review_ledgers.json", ledgers)

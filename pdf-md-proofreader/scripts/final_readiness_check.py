@@ -40,7 +40,7 @@ def newest_corrected_md(workdir: Path) -> Path | None:
 
 def run_validator(pdf: Path, md: Path, workdir: Path) -> dict[str, Any]:
     cmd = [
-        sys.executable,
+        check_run_state.PYTHON_EXECUTABLE,
         str(SCRIPT_DIR / "validate_corrected_md.py"),
         "--pdf",
         str(pdf),
@@ -65,7 +65,7 @@ def run_validator(pdf: Path, md: Path, workdir: Path) -> dict[str, Any]:
 
 def run_encoding_guard(workdir: Path, md: Path) -> dict[str, Any]:
     cmd = [
-        sys.executable,
+        check_run_state.PYTHON_EXECUTABLE,
         str(SCRIPT_DIR / "encoding_guard.py"),
         "--workdir",
         str(workdir),
@@ -91,6 +91,53 @@ def run_encoding_guard(workdir: Path, md: Path) -> dict[str, Any]:
         "stderr": proc.stderr.splitlines(),
         "passed": not blockers,
         "blockers": blockers,
+    }
+
+
+def run_independent_audit(workdir: Path, pdf: Path, md: Path) -> dict[str, Any]:
+    cmd = [
+        check_run_state.PYTHON_EXECUTABLE,
+        str(SCRIPT_DIR / "final_independent_audit.py"),
+        "--workdir",
+        str(workdir),
+        "--pdf",
+        str(pdf),
+        "--md",
+        str(md),
+        "--ledger",
+        str(workdir / "review_ledgers.json"),
+    ]
+    proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
+    report_path = workdir / "final_independent_audit_report.json"
+    blockers: list[str] = []
+    warnings: list[str] = []
+    passed = False
+    if report_path.exists():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8-sig"))
+            passed = bool(report.get("passed")) and report.get("verdict") == "PASS"
+            blockers = [
+                f"{item.get('category', 'audit')}: {item.get('message', '')}".strip()
+                for item in report.get("blockers", [])
+                if isinstance(item, dict)
+            ]
+            warnings = [
+                f"{item.get('category', 'audit')}: {item.get('message', '')}".strip()
+                for item in report.get("warnings", [])
+                if isinstance(item, dict)
+            ]
+        except Exception as exc:
+            blockers = [f"Could not parse final_independent_audit_report.json: {exc}"]
+    else:
+        blockers = ["final_independent_audit.py did not write final_independent_audit_report.json"]
+    return {
+        "command": cmd,
+        "exit_code": proc.returncode,
+        "stdout": proc.stdout.splitlines(),
+        "stderr": proc.stderr.splitlines(),
+        "passed": passed,
+        "blockers": blockers,
+        "warnings": warnings,
     }
 
 
@@ -128,16 +175,18 @@ def delivery_path_blockers(run_state: dict[str, Any], pdf: Path, md: Path, workd
     return blockers, str(expected)
 
 
-def scorecard_self_claim_blockers(scorecard: dict[str, Any], validator_passed: bool) -> list[str]:
+def scorecard_self_claim_blockers(scorecard: dict[str, Any], validator_passed: bool, independent_audit_passed: bool) -> list[str]:
     blockers: list[str] = []
     gates = scorecard.get("hard_gates", {})
-    threshold = scorecard.get("threshold", 98)
-    score = scorecard.get("score")
+    threshold = check_run_state.numeric_value(scorecard.get("threshold", 98))
+    score = check_run_state.numeric_value(scorecard.get("score"))
     if not validator_passed:
         if isinstance(gates, dict) and gates.get("validator_gate") is True:
             blockers.append("scorecard claims validator_gate=true while validator failed")
-        if isinstance(score, (int, float)) and isinstance(threshold, (int, float)) and score >= threshold:
+        if score is not None and threshold is not None and score >= threshold:
             blockers.append("scorecard claims passing score while validator failed")
+    if not independent_audit_passed and isinstance(gates, dict) and gates.get("independent_audit_gate") is True:
+        blockers.append("scorecard claims independent_audit_gate=true while final independent audit failed")
     return blockers
 
 
@@ -154,6 +203,7 @@ def write_final_user_report(workdir: Path, report: dict[str, Any]) -> None:
         f"- Score: `{report.get('score')}`",
         f"- Validator passed: `{report.get('validator_passed')}`",
         f"- Encoding guard passed: `{report.get('encoding_guard_passed')}`",
+        f"- Independent audit passed: `{report.get('independent_audit_passed')}`",
         f"- Open units: `{report.get('open_units')}`",
         f"- Blocked units: `{report.get('blocked_units')}`",
         f"- Unresolved P0/P1 issues: `{report.get('unresolved_p0_p1')}`",
@@ -192,6 +242,7 @@ def main() -> int:
     validator = run_validator(pdf, md, workdir)
     validator_passed = bool(validator["passed"])
     encoding_guard = run_encoding_guard(workdir, md)
+    independent_audit = run_independent_audit(workdir, pdf, md)
 
     units = progress.get("units", [])
     if not isinstance(units, list):
@@ -218,24 +269,42 @@ def main() -> int:
     if not encoding_guard["passed"]:
         blockers.append("encoding_guard.py failed")
         blockers.extend(encoding_guard["blockers"])
+    if not independent_audit["passed"]:
+        blockers.append("final_independent_audit.py failed")
+        blockers.extend(independent_audit["blockers"])
     expected_delivery_path = ""
     if not args.skip_delivery_path_check:
         delivery_blockers, expected_delivery_path = delivery_path_blockers(run_state, pdf, md, workdir)
         blockers.extend(delivery_blockers)
     blockers.extend(state_blockers)
-    blockers.extend(scorecard_self_claim_blockers(scorecard, validator_passed))
+    blockers.extend(scorecard_self_claim_blockers(scorecard, validator_passed, bool(independent_audit["passed"])))
     blockers = list(dict.fromkeys(blockers))
 
-    verdict = "READY" if validator_passed and encoding_guard["passed"] and ready and run_state.get("delivery_status") == "ready" and not blockers else "NOT READY"
+    verdict = (
+        "READY"
+        if validator_passed
+        and encoding_guard["passed"]
+        and independent_audit["passed"]
+        and ready
+        and run_state.get("delivery_status") == "ready"
+        and not blockers
+        else "NOT READY"
+    )
     if verdict != "READY" and not args.no_state_update:
+        previous_phase = str(run_state.get("current_phase") or "").strip()
+        generic_phases = {"", "ready", "delivery_ready", "final_readiness", "final_readiness_repair", "validation"}
+        repair_phase = "final_readiness_repair" if previous_phase in generic_phases else previous_phase
         run_state["delivery_status"] = "not_ready"
-        run_state["current_phase"] = "final_readiness_repair"
+        run_state["current_phase"] = repair_phase
+        check_run_state.refresh_run_state_metadata(run_state, repair_phase)
         run_state["next_action"] = "Resolve blockers in final_readiness_report.json, then rerun final_readiness_check.py."
-        run_state["next_command"] = {
-            "kind": "final_readiness_repair",
-            "script": "scripts/final_readiness_check.py",
-            "workdir": str(workdir),
-        }
+        run_state["next_command"] = check_run_state.script_command(
+            "final_readiness_repair",
+            "scripts/final_readiness_check.py",
+            workdir,
+            pdf=pdf,
+            md=md,
+        )
         atomic_write_json(workdir / "run_state.json", run_state)
         check_run_state.write_resume_note(workdir, run_state, progress_summary, issue_ledger, scorecard)
     report = {
@@ -248,7 +317,9 @@ def main() -> int:
         "expected_delivery_path": expected_delivery_path,
         "validator": validator,
         "encoding_guard": encoding_guard,
+        "independent_audit": independent_audit,
         "encoding_guard_passed": encoding_guard["passed"],
+        "independent_audit_passed": independent_audit["passed"],
         "delivery_status": run_state.get("delivery_status"),
         "validator_passed": run_state.get("validator_passed"),
         "score": scorecard.get("score"),

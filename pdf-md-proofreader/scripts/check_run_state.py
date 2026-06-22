@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from _atomic_io import atomic_write_json, atomic_write_text
 
@@ -16,6 +22,8 @@ PROTOCOL_VERSION = "2026-06-recovery"
 DONE_STATUSES = {"verified", "not_applicable"}
 ACTIVE_STATUSES = {"pending", "in_progress", "blocked"}
 HIGH_RISK_TYPES = {"formula", "table", "footnote", "reading_order", "figure", "references"}
+SKILL_DIR = SCRIPT_DIR.parent
+PYTHON_EXECUTABLE = os.environ.get("PDF_MD_PROOFREADER_PYTHON") or sys.executable or "python"
 
 
 def utc_now() -> str:
@@ -124,21 +132,49 @@ def scorecard_passes(scorecard: dict[str, Any]) -> bool:
     return not scorecard_blockers(scorecard)
 
 
+def numeric_value(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", stripped):
+            return float(stripped)
+    return None
+
+
 def scorecard_blockers(scorecard: dict[str, Any]) -> list[str]:
     blockers: list[str] = []
-    threshold = scorecard.get("threshold", 98)
-    score = scorecard.get("score")
-    if not isinstance(score, (int, float)) or score < threshold:
-        blockers.append(f"score is below threshold {threshold}")
+    threshold = numeric_value(scorecard.get("threshold", 98))
+    if threshold is None:
+        threshold = 98.0
+        blockers.append("scorecard threshold is not numeric")
+    score = numeric_value(scorecard.get("score"))
+    if score is None or score < threshold:
+        blockers.append(f"score is below threshold {threshold:g}")
     categories = scorecard.get("categories", {})
     if not isinstance(categories, dict) or not categories:
         blockers.append("scorecard categories are missing")
     else:
-        points_sum = sum(float(item.get("points", 0)) for item in categories.values() if isinstance(item, dict))
-        awarded_sum = sum(float(item.get("awarded", 0)) for item in categories.values() if isinstance(item, dict))
+        points_sum = 0.0
+        awarded_sum = 0.0
+        for name, item in categories.items():
+            if not isinstance(item, dict):
+                continue
+            points = numeric_value(item.get("points", 0))
+            awarded = numeric_value(item.get("awarded", 0))
+            if points is None:
+                blockers.append(f"scorecard category {name!r} points is not numeric")
+            else:
+                points_sum += points
+            if awarded is None:
+                blockers.append(f"scorecard category {name!r} awarded is not numeric")
+            else:
+                awarded_sum += awarded
         if abs(points_sum - 100.0) > 0.01:
             blockers.append("scorecard category points do not sum to 100")
-        if isinstance(score, (int, float)) and abs(awarded_sum - float(score)) > 0.01:
+        if score is not None and abs(awarded_sum - score) > 0.01:
             blockers.append("scorecard awarded values do not sum to score")
     gates = scorecard.get("hard_gates", {})
     if not isinstance(gates, dict):
@@ -152,6 +188,11 @@ def scorecard_blockers(scorecard: dict[str, Any]) -> list[str]:
         "footnote_gate",
         "footnote_endnote_gate",
         "linear_assembly_gate",
+        "latex_artifact_gate",
+        "figure_caption_sequence_gate",
+        "formula_residual_gate",
+        "reference_entry_gate",
+        "independent_audit_gate",
         "issue_gate",
         "validator_gate",
     ]:
@@ -236,28 +277,81 @@ def required_references_for_phase(phase: str) -> list[str]:
         refs.append("references/table-format-standards.md")
     if "reading" in phase:
         refs.append("references/two-column-workflow.md")
+    if phase in {"validation", "ready_check", "scoring", "final_readiness_repair", "validation_repair"}:
+        refs.append("references/final-independent-audit.md")
     return refs
 
 
-def next_command_for_phase(phase: str, next_action: str, progress_summary: dict[str, Any]) -> dict[str, Any]:
+def refresh_run_state_metadata(run_state: dict[str, Any], phase: str | None = None) -> dict[str, Any]:
+    run_state.setdefault("version", STATE_VERSION)
+    run_state["skill_name"] = "pdf-md-proofreader"
+    run_state["skill_protocol_version"] = PROTOCOL_VERSION
+    run_state["required_skill_reload"] = True
+    run_state["resume_entrypoint"] = "scripts/task_doctor.py"
+    if phase is not None:
+        run_state["required_references"] = required_references_for_phase(phase)
+    return run_state
+
+
+def script_command(
+    kind: str,
+    script: str,
+    workdir: Path,
+    *,
+    pdf: Any = None,
+    md: Any = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    script_path = Path(script)
+    if not script_path.is_absolute():
+        script_path = SKILL_DIR / script_path
+    args = [PYTHON_EXECUTABLE, str(script_path), "--workdir", str(workdir)]
+    command: dict[str, Any] = {
+        "kind": kind,
+        "executable": PYTHON_EXECUTABLE,
+        "script": script,
+        "script_path": str(script_path),
+        "cwd": str(SKILL_DIR),
+        "workdir": str(workdir),
+        "args": args,
+    }
+    if pdf:
+        command["pdf"] = str(pdf)
+        command["args"].extend(["--pdf", str(pdf)])
+    if md:
+        command["md"] = str(md)
+        command["args"].extend(["--md", str(md)])
+    command.update(extra)
+    return command
+
+
+def next_command_for_phase(
+    phase: str,
+    next_action: str,
+    progress_summary: dict[str, Any],
+    workdir: Path,
+    run_state: dict[str, Any],
+) -> dict[str, Any]:
+    pdf = run_state.get("pdf")
+    md = run_state.get("corrected_md")
     if phase == "validation":
-        return {"kind": "final_readiness", "script": "scripts/final_readiness_check.py"}
+        return script_command("final_readiness", "scripts/final_readiness_check.py", workdir, pdf=pdf, md=md)
     if phase == "ready_check":
-        return {"kind": "final_readiness", "script": "scripts/final_readiness_check.py"}
+        return script_command("final_readiness", "scripts/final_readiness_check.py", workdir, pdf=pdf, md=md)
     if phase == "scoring":
-        return {"kind": "scorecard_repair", "file": "scorecard.json"}
+        return {"kind": "scorecard_repair", "workdir": str(workdir), "file": str(workdir / "scorecard.json")}
     if phase == "issue_resolution":
-        return {"kind": "issue_resolution", "file": "issue_ledger.json"}
+        return {"kind": "issue_resolution", "workdir": str(workdir), "file": str(workdir / "issue_ledger.json")}
     if phase == "blocked_review":
         blocked = progress_summary.get("blocked_units") or []
-        return {"kind": "blocked_unit_review", "unit_id": blocked[0].get("unit_id") if blocked else None}
+        return {"kind": "blocked_unit_review", "workdir": str(workdir), "unit_id": blocked[0].get("unit_id") if blocked else None}
     if phase == "delivery_ready":
-        return {"kind": "deliver"}
+        return {"kind": "deliver", "workdir": str(workdir)}
     open_units = progress_summary.get("open_units") or []
     next_unit = choose_next_unit(open_units)
     if next_unit:
-        return {"kind": "verify_unit", "unit_id": next_unit.get("unit_id"), "unit_type": next_unit.get("type")}
-    return {"kind": "follow_next_action", "text": next_action}
+        return {"kind": "verify_unit", "workdir": str(workdir), "unit_id": next_unit.get("unit_id"), "unit_type": next_unit.get("type")}
+    return {"kind": "follow_next_action", "workdir": str(workdir), "text": next_action}
 
 
 def can_mark_ready(run_state: dict[str, Any], progress_summary: dict[str, Any], issue_ledger: dict[str, Any], scorecard: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -274,6 +368,26 @@ def can_mark_ready(run_state: dict[str, Any], progress_summary: dict[str, Any], 
     return not reasons, reasons
 
 
+def final_readiness_report_blockers(workdir: Path) -> list[str]:
+    report_path = workdir / "final_readiness_report.json"
+    if not report_path.exists():
+        return ["final_readiness_report.json is missing; run scripts/final_readiness_check.py instead of --mark-ready."]
+    try:
+        report = read_json(report_path)
+    except Exception as exc:
+        return [f"Could not read final_readiness_report.json: {exc}"]
+    blockers: list[str] = []
+    if report.get("verdict") != "READY":
+        blockers.append("final_readiness_report.json verdict is not READY.")
+    for field in ["validator_passed", "encoding_guard_passed", "independent_audit_passed"]:
+        if report.get(field) is not True:
+            blockers.append(f"final_readiness_report.json has {field}!=true.")
+    report_blockers = report.get("blockers")
+    if isinstance(report_blockers, list) and report_blockers:
+        blockers.append("final_readiness_report.json still lists blockers.")
+    return blockers
+
+
 def update_run_state(
     workdir: Path,
     run_state: dict[str, Any],
@@ -283,6 +397,7 @@ def update_run_state(
     *,
     mark_validator_passed: bool = False,
     mark_ready: bool = False,
+    require_final_readiness_report: bool = False,
 ) -> dict[str, Any]:
     now = utc_now()
     if mark_validator_passed:
@@ -290,28 +405,27 @@ def update_run_state(
     run_state["all_units_verified"] = progress_summary["all_units_verified"]
     run_state["score"] = scorecard.get("score", run_state.get("score", 0))
     run_state["last_checkpoint_at"] = now
-    run_state.setdefault("version", STATE_VERSION)
-    run_state["skill_name"] = "pdf-md-proofreader"
-    run_state["skill_protocol_version"] = PROTOCOL_VERSION
-    run_state["required_skill_reload"] = True
-    run_state["resume_entrypoint"] = "scripts/task_doctor.py"
     previous_ready = run_state.get("delivery_status") == "ready"
     run_state["delivery_status"] = "ready" if previous_ready else "not_ready"
     phase, next_action = compute_next_action(run_state, progress_summary, issue_ledger, scorecard)
+    refresh_run_state_metadata(run_state, phase)
     run_state["current_phase"] = phase
     run_state["next_action"] = next_action
-    run_state["next_command"] = next_command_for_phase(phase, next_action, progress_summary)
-    run_state["required_references"] = required_references_for_phase(phase)
+    run_state["next_command"] = next_command_for_phase(phase, next_action, progress_summary, workdir, run_state)
     if previous_ready and phase != "delivery_ready":
         run_state["delivery_status"] = "not_ready"
     if mark_ready:
         ready, reasons = can_mark_ready(run_state, progress_summary, issue_ledger, scorecard)
+        if require_final_readiness_report:
+            readiness_blockers = final_readiness_report_blockers(workdir)
+            reasons.extend(readiness_blockers)
+            ready = ready and not readiness_blockers
         if ready:
+            refresh_run_state_metadata(run_state, "delivery_ready")
             run_state["delivery_status"] = "ready"
             run_state["current_phase"] = "delivery_ready"
             run_state["next_action"] = "Deliver corrected Markdown."
-            run_state["next_command"] = {"kind": "deliver"}
-            run_state["required_references"] = required_references_for_phase("delivery_ready")
+            run_state["next_command"] = {"kind": "deliver", "workdir": str(workdir)}
         else:
             run_state["delivery_status"] = "not_ready"
             run_state["ready_blockers"] = reasons
@@ -407,6 +521,17 @@ def write_resume_note(workdir: Path, run_state: dict[str, Any], progress_summary
     atomic_write_text(workdir / "resume_note.md", "\n".join(lines) + "\n")
 
 
+def refresh_resume_note_if_possible(workdir: Path) -> bool:
+    try:
+        run_state, progress, issue_ledger, scorecard = load_state(workdir)
+        units = progress.get("units", [])
+        progress_summary = unit_status_summary(units if isinstance(units, list) else [])
+        write_resume_note(workdir, run_state, progress_summary, issue_ledger, scorecard)
+        return True
+    except Exception:
+        return False
+
+
 def print_summary(workdir: Path, run_state: dict[str, Any], progress_summary: dict[str, Any], issue_ledger: dict[str, Any], scorecard: dict[str, Any]) -> None:
     print(f"Workdir: {workdir}")
     print(f"Current phase: {run_state.get('current_phase')}")
@@ -445,6 +570,7 @@ def main() -> int:
         scorecard,
         mark_validator_passed=args.mark_validator_passed,
         mark_ready=args.mark_ready,
+        require_final_readiness_report=args.mark_ready,
     )
     write_resume_note(workdir, run_state, progress_summary, issue_ledger, scorecard)
     print_summary(workdir, run_state, progress_summary, issue_ledger, scorecard)

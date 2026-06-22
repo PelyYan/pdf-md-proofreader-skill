@@ -23,6 +23,8 @@ Run bundled script commands from the skill root directory, the folder containing
 
 ## Installed-Only Dependency Policy
 
+Bundled Python scripts require Python 3.10 or newer because they use modern type-hint syntax such as `str | None` and `list[...]`.
+
 Use only packages already installed in the active Python unless the user explicitly approves installation. Probe before use:
 
 ```powershell
@@ -50,16 +52,18 @@ Use this six-step loop as the default for long or high-stakes academic papers. I
 2. **High-risk ledger pass.** Build and verify ledgers for formulas, tables, footnotes, and any two-column reading-order pages first. These items are hard gates: displayed formulas, formula numbers, table numbers, table data, standard errors, significance stars, sample sizes, table notes, footnote markers, footnote text, and page reading order must be verified against PDF page images.
 3. **Issue-only subagent detection.** When subagent tools are available and the task is large enough, dispatch subagents only to find issues in assigned scopes. Subagents must not edit the final Markdown. They report PDF page, MD excerpt, problem, suggested correction, severity, and confidence.
 4. **Main-agent adjudication and unified edits.** The main agent deduplicates all reported issues, rechecks each candidate issue against the PDF, accepts or rejects it, and edits one canonical corrected Markdown file. Only the main agent modifies the final file.
-5. **Global scoring and validation.** Run the validation script, recheck all ledgers, and score the corrected Markdown. Formula and table hard gates must be complete before the score can pass.
+5. **Global scoring and validation.** Run the validation script, recheck all ledgers, run the independent final audit, and score the corrected Markdown. Formula, table, figure, reference, and artifact hard gates must be complete before the score can pass.
 6. **Repeat until quality threshold.** Run another targeted review round for any failed gate, unresolved P0/P1 issue, or score below threshold. Deliver only after the validator passes, no P0/P1 issues remain, formulas and tables are fully verified, and the score is at least 98/100.
 
 Read `references/subagent-workflow.md` before using subagents or scoring a paper.
 
-For long papers, resumed runs, or any run likely to survive context compaction, read `references/resumable-workflow.md` and `references/recovery-protocol.md`.
+For long papers, resumed runs, or any run likely to survive context compaction, read `references/resumable-workflow.md` and `references/recovery-protocol.md`. Run `scripts/task_doctor.py` first after compaction, repeated validation failures, mixed footnote marker systems, stale ledgers, or unclear `next_action`.
 
 For papers with footnotes, page-bottom notes, or body text interrupted by notes/tables, also read `references/footnote-and-linear-assembly.md`. Default to moving body footnotes into a `## Footnotes` or `## Notes` section before references.
 
 For two-column or mixed-layout English journal articles, also read `references/two-column-workflow.md`. Do not try to repair severe reading-order errors with ad hoc paragraph rules.
+
+Before final delivery, read `references/final-independent-audit.md`. The independent audit is a hard delivery gate and does not trust ledger self-reports.
 
 ## Workflow
 
@@ -294,7 +298,7 @@ Before delivery, run the single final readiness command:
 python scripts/final_readiness_check.py --workdir "<workdir>" --pdf "<source.pdf>" --md "<paper.corrected.md>"
 ```
 
-This command runs the strict validator, runs `encoding_guard.py`, checks that the paper-directory deliverable exists and matches the validated Markdown, refreshes `run_state.json`, writes `final_readiness_report.json`, and prints `READY` or `NOT READY`. Deliver only when it prints `READY`. `NOT READY` is a valid verdict, not a tool crash; use `--strict-exit` only when a nonzero exit code is desired for automation.
+This command runs the strict validator, runs `encoding_guard.py`, runs the independent final audit, checks that the paper-directory deliverable exists and matches the validated Markdown, refreshes `run_state.json`, writes `final_readiness_report.json`, and prints `READY` or `NOT READY`. Deliver only when it prints `READY`. `NOT READY` is a valid verdict, not a tool crash; use `--strict-exit` only when a nonzero exit code is desired for automation.
 
 Use the lower-level validator for debugging failed categories:
 
@@ -307,6 +311,8 @@ For ordinary repair rounds, prefer the wrapper that captures failures without tr
 ```powershell
 python scripts/run_validation_round.py --workdir "<workdir>" --pdf "<source.pdf>" --md "<paper.corrected.md>"
 ```
+
+This wrapper runs both the strict validator and the independent final audit; either one can keep the round in `FAIL`.
 
 After any validator or readiness failure, follow `final_readiness_report.json`, `resume_note.md`, and `run_state.json` field `next_action`; fix listed blockers instead of delivering.
 
@@ -321,6 +327,7 @@ The final file must satisfy:
 - The paper-directory deliverable `<paper-stem>.corrected.md` exists and matches the Markdown passed to `final_readiness_check.py`.
 - No Markdown image links.
 - No replacement characters, obvious mojibake, or marker artifacts.
+- No LaTeX/marker residue such as `\begin{tabular}`, math-wrapped reference fragments, duplicated formula fragments, missing figure labels, or split DOI/URL artifacts.
 - Balanced display math fences.
 - No empty or malformed table blocks.
 - Formula numbers preserved from the PDF and every formula ledger entry verified.
@@ -337,9 +344,10 @@ The final file must satisfy:
 - No unresolved P0/P1 issues in the issue ledger.
 - Quality score is at least 98/100 under the scoring rubric in `references/subagent-workflow.md`.
 - `review_ledgers.json`, `issue_ledger.json`, and `scorecard.json` pass the strict schema and evidence checks in `references/subagent-workflow.md`.
-- `scorecard.json` hard gates include and pass `formula_gate`, `formula_explanation_gate`, `table_gate`, `table_evidence_gate`, `footnote_gate`, `footnote_endnote_gate`, `reading_order_gate`, `linear_assembly_gate`, `issue_gate`, and `validator_gate`; category `awarded` values sum exactly to the claimed score.
+- `scorecard.json` hard gates include and pass `formula_gate`, `formula_explanation_gate`, `table_gate`, `table_evidence_gate`, `footnote_gate`, `footnote_endnote_gate`, `reading_order_gate`, `linear_assembly_gate`, `latex_artifact_gate`, `figure_caption_sequence_gate`, `formula_residual_gate`, `reference_entry_gate`, `independent_audit_gate`, `issue_gate`, and `validator_gate`; category `awarded` values sum exactly to the claimed score.
 - `run_state.json` has `delivery_status: "ready"` and `validator_passed: true`.
 - `final_readiness_report.json` has `verdict: "READY"`.
+- `final_independent_audit_report.json` has `verdict: "PASS"`.
 - State files pass `encoding_guard.py`; terminal display mojibake alone is not a blocker, but file-level U+FFFD replacement characters, unparseable JSON, or mojibake inside ledgers are hard blockers.
 
 If validation or scoring fails, fix the Markdown and rerun a targeted review round. If a source ambiguity remains after visual inspection, report the exact PDF page and reason instead of silently guessing.
@@ -357,6 +365,8 @@ For multi-agent issue detection, adjudication, and quality scoring, read `refere
 For resumable long-running work, state files, and safe continuation after context compaction, read `references/resumable-workflow.md`.
 
 For cold-start resume, failed transactions, encoding recovery, ledger reconciliation, validation loops, and user-visible status reports, read `references/recovery-protocol.md`.
+
+For the independent final audit, conversion-residue blockers, figure-label completeness, and reference-entry artifact checks, read `references/final-independent-audit.md`.
 
 For footnote endnotes and single-column linear assembly checks, read `references/footnote-and-linear-assembly.md`.
 

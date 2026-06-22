@@ -30,7 +30,12 @@ def parse_pages(spec: str, page_count: int) -> list[int]:
                 raise SystemExit(f"Invalid page range {part!r}: start is greater than end.")
             pages.update(range(start, end + 1))
         else:
-            pages.add(int(part))
+            try:
+                pages.add(int(part))
+            except ValueError as exc:
+                raise SystemExit(
+                    f"Invalid --pages item {part!r}. Use examples like 'all', '1', '1-3', or '1,4,7-9'."
+                ) from exc
     bad = [p for p in pages if p < 1 or p > page_count]
     if bad:
         raise SystemExit(f"Page numbers out of range 1..{page_count}: {bad}")
