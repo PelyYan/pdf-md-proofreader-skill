@@ -27,6 +27,25 @@ REFERENCE_HEADING_RE = re.compile(r"^#{1,6}\s*(references|bibliography|\u53c2\u8
 ENDNOTE_ENCLOSED_LINE_RE = re.compile(
     rf"^\s*(?:[-*]\s*)?(?:<(?:p|div|li)[^>]*>\s*)?({ENCLOSED_MARKER_PATTERN})(?:[.)\u3001\uff0e:：]|\s+)"
 )
+PUBLICATION_FOOTER_PATTERNS = [
+    (re.compile(r"\bDownloaded\s+from\b|\bacademic\.oup\.com\b", re.I), "download/source footer text"),
+    (
+        re.compile(r"^\s*The\s+[A-Z][A-Za-z& ]+\s+\d{1,3}\s*\(\d{4}\)\s*\d+\s*[-\u2013]\s*\d+\s*$", re.I),
+        "journal page footer",
+    ),
+    (
+        re.compile(r"(?:\u00a9|\(c\)|copyright).{0,80}\b(?:author|authors|publisher|press|society)\b", re.I),
+        "copyright footer",
+    ),
+    (
+        re.compile(
+            r"^\s*(?:published\s+by|for\s+permissions|all\s+rights\s+reserved|advance\s+access\s+publication)\b"
+            r"|\b(?:journals\.permissions|permissions@)\b",
+            re.I,
+        ),
+        "publication metadata footer",
+    ),
+]
 
 
 def utc_now() -> str:
@@ -99,6 +118,92 @@ def enclosed_note_definition_markers(text: str) -> list[str]:
         if match:
             markers.append(match.group(1))
     return markers
+
+
+def strip_final_note_marker(line: str) -> str:
+    clean = re.sub(r"^\s*(?:[-*]\s*)?(?:<(?:p|div|li)[^>]*>\s*)?", "", line.strip(), flags=re.I)
+    patterns = [
+        rf"^<sup>\s*\^?\{{?{FOOTNOTE_MARKER_PATTERN}\}}?\s*</sup>\s*:?\s*",
+        rf"^\[\^{FOOTNOTE_MARKER_PATTERN}\]:?\s*",
+        rf"^\[{FOOTNOTE_MARKER_PATTERN}\]\s*:?\s*",
+        rf"^{FOOTNOTE_MARKER_PATTERN}\s*(?:[.)\u3001\uff0e:：]|\s+)\s*",
+        r"^[\u2460-\u24FF]{1,4}\s*",
+    ]
+    for pattern in patterns:
+        updated = re.sub(pattern, "", clean, count=1, flags=re.I)
+        if updated != clean:
+            return updated.strip()
+    return clean
+
+
+def normalize_note_compare_text(value: str) -> str:
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"\[[^\]]+\]\([^)]+\)", " ", value)
+    value = re.sub(r"[*_`]+", " ", value)
+    value = re.sub(r"[^\w\u4e00-\u9fff@.]+", " ", value, flags=re.U)
+    return " ".join(value.lower().split())
+
+
+def endnote_line_range(text: str) -> tuple[int | None, int | None]:
+    start = None
+    lines = text.splitlines()
+    for idx, line in enumerate(lines, 1):
+        if ENDNOTE_HEADING_RE.match(line.strip()):
+            start = idx + 1
+            break
+    if start is None:
+        return None, None
+    end = len(lines)
+    for idx in range(start, len(lines) + 1):
+        if REFERENCE_HEADING_RE.match(lines[idx - 1].strip()):
+            end = idx - 1
+            break
+    return start, end
+
+
+def duplicate_footnote_body_lines(text: str) -> list[int]:
+    start, end = endnote_line_range(text)
+    if start is None or end is None:
+        return []
+    lines = text.splitlines()
+    note_needles: list[str] = []
+    for line_no in range(start, end + 1):
+        stripped = lines[line_no - 1].strip()
+        note_text = strip_final_note_marker(stripped)
+        if note_text == stripped:
+            continue
+        normalized = normalize_note_compare_text(note_text)
+        if len(normalized) >= 50:
+            note_needles.append(normalized[: min(140, len(normalized))])
+    duplicates: list[int] = []
+    for line_no, line in enumerate(lines, 1):
+        if start <= line_no <= end:
+            continue
+        if REFERENCE_HEADING_RE.match(line.strip()):
+            break
+        normalized = normalize_note_compare_text(line)
+        if any(len(needle) >= 50 and needle[:50] in normalized for needle in note_needles):
+            duplicates.append(line_no)
+    return duplicates
+
+
+def publication_footer_residue_lines(text: str) -> list[tuple[int, str]]:
+    start, end = endnote_line_range(text)
+    residue: list[tuple[int, str]] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if start is not None and end is not None and start <= line_no <= end:
+            continue
+        stripped = re.sub(r"<[^>]+>", " ", line)
+        stripped = " ".join(stripped.split())
+        if not stripped:
+            continue
+        if REFERENCE_HEADING_RE.match(stripped):
+            break
+        for pattern, label in PUBLICATION_FOOTER_PATTERNS:
+            if pattern.search(stripped):
+                residue.append((line_no, label))
+                break
+    return residue
 
 
 def table_count(text: str) -> int:
@@ -178,6 +283,50 @@ def diagnose(
         if phase == "footnote_recovery":
             next_action = "Run a footnote transaction: scan markers, build a plan, rebuild Footnotes section and footnote_ledger together."
             next_command = check_run_state.script_command("footnote_recovery", "scripts/reconcile_review_ledgers.py", workdir, md=md_path)
+            return {
+                "phase": phase,
+                "blockers": blockers,
+                "warnings": warnings,
+                "next_action": next_action,
+                "next_command": next_command,
+            }
+
+        duplicate_lines = duplicate_footnote_body_lines(text)
+        if duplicate_lines:
+            phase = "footnote_recovery"
+            blockers.append(
+                "footnote text is duplicated in the article body and final Footnotes/Notes section "
+                f"near line(s) {', '.join(str(line) for line in duplicate_lines[:8])}"
+            )
+            next_action = "Remove duplicated footnote text from the article body, keep body markers, then reconcile ledgers and rerun validation."
+            next_command = {
+                "kind": "manual_footnote_repair",
+                "workdir": str(workdir),
+                "file": str(md_path) if md_path else "",
+                "lines": duplicate_lines[:20],
+            }
+            return {
+                "phase": phase,
+                "blockers": blockers,
+                "warnings": warnings,
+                "next_action": next_action,
+                "next_command": next_command,
+            }
+
+        footer_lines = publication_footer_residue_lines(text)
+        if footer_lines:
+            phase = "front_matter_repair"
+            blockers.append(
+                "possible PDF page furniture remains in article body/front matter: "
+                + "; ".join(f"line {line} ({label})" for line, label in footer_lines[:8])
+            )
+            next_action = "Remove PDF page headers, footers, copyright, download, and publication metadata unless visually verified as article content."
+            next_command = {
+                "kind": "manual_front_matter_repair",
+                "workdir": str(workdir),
+                "file": str(md_path) if md_path else "",
+                "lines": [line for line, _label in footer_lines[:20]],
+            }
             return {
                 "phase": phase,
                 "blockers": blockers,

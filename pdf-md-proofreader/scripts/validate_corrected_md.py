@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,13 @@ MOJIBAKE_MARKERS = [
     "\u95b5",
     "\u95c1",
 ]
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+EDITORIAL_PHRASE_RE = re.compile(
+    r"(?:PDF\s+text-layer\s+artifact|glued\s+footnote|agent\s+note|"
+    r"\bplaceholder\b|\bTODO\b|\bFIXME\b|\bXXX\b|"
+    r"\u5360\u4f4d|\u5f85\u8865|\u811a\u624b\u67b6)",
+    re.I,
+)
 
 ARTIFICIAL_HYPHEN_WORDS = [
     "sub-sidies",
@@ -900,11 +908,150 @@ def validate_footnote_layout_text(text: str, failures: list[str]) -> None:
             )
 
 
+PUBLICATION_FOOTER_PATTERNS = [
+    (
+        re.compile(r"\bDownloaded\s+from\b|\bacademic\.oup\.com\b", re.I),
+        "download/source footer text",
+    ),
+    (
+        re.compile(r"^\s*The\s+[A-Z][A-Za-z& ]+\s+\d{1,3}\s*\(\d{4}\)\s*\d+\s*[-\u2013]\s*\d+\s*$", re.I),
+        "journal page footer",
+    ),
+    (
+        re.compile(r"(?:\u00a9|\(c\)|copyright).{0,80}\b(?:author|authors|publisher|press|society)\b", re.I),
+        "copyright footer",
+    ),
+    (
+        re.compile(
+            r"^\s*(?:published\s+by|for\s+permissions|all\s+rights\s+reserved|advance\s+access\s+publication)\b"
+            r"|\b(?:journals\.permissions|permissions@)\b",
+            re.I,
+        ),
+        "publication metadata footer",
+    ),
+]
+
+
+def strip_final_note_marker(line: str) -> str:
+    clean = re.sub(r"^\s*(?:[-*]\s*)?(?:<(?:p|div|li)[^>]*>\s*)?", "", line.strip(), flags=re.I)
+    patterns = [
+        rf"^<sup>\s*\^?\{{?{FOOTNOTE_MARKER_PATTERN}\}}?\s*</sup>\s*:?\s*",
+        rf"^\[\^{FOOTNOTE_MARKER_PATTERN}\]:?\s*",
+        rf"^\[{FOOTNOTE_MARKER_PATTERN}\]\s*:?\s*",
+        rf"^{FOOTNOTE_MARKER_PATTERN}\s*(?:[.)\u3001\uff0e:：]|\s+)\s*",
+        r"^[\u2460-\u24FF]{1,4}\s*",
+    ]
+    for pattern in patterns:
+        updated = re.sub(pattern, "", clean, count=1, flags=re.I)
+        if updated != clean:
+            return updated.strip()
+    return clean
+
+
+def normalize_note_compare_text(value: str) -> str:
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"\[[^\]]+\]\([^)]+\)", " ", value)
+    value = re.sub(r"[*_`]+", " ", value)
+    value = re.sub(r"[^\w\u4e00-\u9fff@.]+", " ", value, flags=re.U)
+    return " ".join(value.lower().split())
+
+
+def final_note_entries_for_duplicate_check(text: str) -> list[tuple[int, str, str]]:
+    start, end = endnote_section_bounds(text)
+    if start is None or end is None:
+        return []
+    entries: list[tuple[int, str, str]] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if line_no <= start or line_no >= end:
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        note_text = strip_final_note_marker(stripped)
+        if note_text == stripped:
+            continue
+        normalized = normalize_note_compare_text(note_text)
+        if len(normalized) >= 50:
+            entries.append((line_no, note_text, normalized))
+    return entries
+
+
+def body_text_outside_notes_and_references(text: str) -> tuple[str, dict[int, str]]:
+    end_start, end_end = endnote_section_bounds(text)
+    lines = text.splitlines()
+    body_lines: list[str] = []
+    line_map: dict[int, str] = {}
+    in_references = False
+    table_ranges = table_line_ranges(text)
+    for line_no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if REFERENCE_HEADING_RE.search(stripped):
+            in_references = True
+        in_endnotes = end_start is not None and end_start < line_no < (end_end or len(lines) + 1)
+        if in_references or in_endnotes or line_in_ranges(line_no, table_ranges):
+            continue
+        normalized = normalize_note_compare_text(line)
+        if normalized:
+            body_lines.append(normalized)
+            line_map[line_no] = normalized
+    return "\n".join(body_lines), line_map
+
+
+def validate_duplicate_footnote_text(text: str, failures: list[str]) -> None:
+    entries = final_note_entries_for_duplicate_check(text)
+    if not entries:
+        return
+    body_text, line_map = body_text_outside_notes_and_references(text)
+    for note_line, _note_text, normalized_note in entries:
+        needle = normalized_note[: min(140, len(normalized_note))]
+        if len(needle) < 50 or needle not in body_text:
+            continue
+        body_line = next((line_no for line_no, normalized in line_map.items() if needle[:50] in normalized), None)
+        location = f"line {body_line}" if body_line else "the body"
+        failures.append(
+            f"Footnote text duplicated in body at {location} and final note line {note_line}; "
+            "move the note text only to the Footnotes/Notes section and keep only the body marker in the article text."
+        )
+
+
+def validate_publication_footer_residue(text: str, failures: list[str]) -> None:
+    end_start, end_end = endnote_section_bounds(text)
+    lines = text.splitlines()
+    in_references = False
+    for line_no, line in enumerate(lines, 1):
+        stripped = strip_inline_markup(line).strip()
+        if REFERENCE_HEADING_RE.search(stripped):
+            in_references = True
+        in_endnotes = end_start is not None and end_start < line_no < (end_end or len(lines) + 1)
+        if in_references or in_endnotes or not stripped:
+            continue
+        for pattern, label in PUBLICATION_FOOTER_PATTERNS:
+            if pattern.search(stripped):
+                failures.append(
+                    f"Possible {label} remains in article body/front matter at line {line_no}; remove PDF page furniture unless it is verified article content."
+                )
+                break
+
+
 FIXED_EFFECT_DIMENSION_TERMS = {
     "i": ["firm", "entity", "individual", "unit", "company", "enterprise", "establishment", "plant"],
     "c": ["country", "group", "region", "province", "city", "industry", "sector", "market", "cohort"],
     "t": ["year", "time", "period", "date", "month", "quarter"],
 }
+FORMULA_EXPLANATION_INTRO_RE = re.compile(
+    r"^\s*(?:where\b|in\s+which\b|with\b|here\b|let\b|denot\w+\b|"
+    r"is\s+(?:defined|given|computed|measured|denoted)\s+(?:as|by)\b|"
+    r"we\s+(?:define|let|denote|comput\w+|measure)\b|"
+    r"represents?\b|captures?\b|measures?\b|refers?\s+to\b|equals?\b|"
+    r"\u5176\u4e2d|\u5f0f\u4e2d|\u8fd9\u91cc|\u8868\u793a|\u5b9a\u4e49\u4e3a|\u53d8\u91cf|\u8bb0\u4e3a)",
+    re.I,
+)
+FORMULA_EXPLANATION_ANYWHERE_RE = re.compile(
+    r"\b(?:where|in\s+which|denot\w+|defined|given\s+by|computed\s+as|"
+    r"measured\s+as|represents?|captures?|measures?|refers?\s+to)\b|"
+    r"\u5176\u4e2d|\u5f0f\u4e2d|\u8868\u793a|\u5b9a\u4e49\u4e3a|\u8bb0\u4e3a",
+    re.I,
+)
 
 
 def has_fixed_effect_phrase(text: str, terms: list[str]) -> bool:
@@ -965,6 +1112,85 @@ def validate_formula_explanation_text(text: str, failures: list[str]) -> None:
                     )
 
 
+def parse_line_range(value: Any) -> tuple[int, int] | None:
+    if isinstance(value, int):
+        return (value, value) if value > 0 else None
+    if isinstance(value, list) and value:
+        ints = [int(item) for item in value if isinstance(item, int) or str(item).strip().isdigit()]
+        if ints:
+            return min(ints), max(ints)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    nums = [int(item) for item in re.findall(r"\d+", text)]
+    if not nums:
+        return None
+    return min(nums), max(nums)
+
+
+def formula_end_line_from_entry(entry: dict[str, Any], lines: list[str]) -> int | None:
+    ranged = parse_line_range(entry.get("md_line_range") or entry.get("formula_md_line_range"))
+    if ranged:
+        return ranged[1]
+    line_no = entry.get("md_line")
+    try:
+        start = int(line_no)
+    except (TypeError, ValueError):
+        return None
+    if start < 1 or start > len(lines):
+        return None
+    if "$$" not in lines[start - 1]:
+        return start
+    fence_count = lines[start - 1].count("$$")
+    end = start
+    while fence_count % 2 and end < len(lines):
+        end += 1
+        fence_count += lines[end - 1].count("$$")
+    return end
+
+
+def formula_explanation_candidate(lines: list[str], formula_end_line: int | None) -> tuple[str, str]:
+    if formula_end_line is None:
+        return "", ""
+    start: int | None = None
+    end_limit = min(len(lines), formula_end_line + 14)
+    for idx in range(formula_end_line, end_limit):
+        stripped = lines[idx].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#") or stripped.startswith("$$") or stripped.startswith("|"):
+            break
+        if re.match(r"</?(?:table|tr|td|th|thead|tbody)\b", stripped, re.I):
+            break
+        start = idx + 1
+        break
+    if start is None:
+        return "", ""
+    end = start
+    for idx in range(start - 1, min(len(lines), start + 8)):
+        stripped = lines[idx].strip()
+        if idx > start - 1 and (
+            not stripped
+            or stripped.startswith("#")
+            or stripped.startswith("$$")
+            or stripped.startswith("|")
+            or re.match(r"</?(?:table|tr|td|th|thead|tbody)\b", stripped, re.I)
+        ):
+            break
+        end = idx + 1
+    preview = " ".join(line.strip() for line in lines[start - 1 : end] if line.strip())
+    has_math_or_variable_trace = bool(
+        "$" in preview
+        or re.search(r"\\[A-Za-z]+", preview)
+        or re.search(r"\b[A-Za-z]_\{?[A-Za-z0-9]+\}?\b", preview)
+    )
+    if has_math_or_variable_trace and (
+        FORMULA_EXPLANATION_INTRO_RE.search(preview) or FORMULA_EXPLANATION_ANYWHERE_RE.search(preview[:260])
+    ):
+        return f"{start}-{end}", preview[:900]
+    return "", preview[:900]
+
+
 def validate_basic_text(
     text: str,
     failures: list[str],
@@ -972,6 +1198,11 @@ def validate_basic_text(
     documented_anomalies: list[dict[str, Any]] | None = None,
 ) -> None:
     text_without_code = strip_markdown_code(text)
+    if HTML_COMMENT_RE.search(text_without_code):
+        failures.append("HTML comments or agent annotations remain in the delivered Markdown.")
+    comment_free_text = HTML_COMMENT_RE.sub(" ", text_without_code)
+    if EDITORIAL_PHRASE_RE.search(comment_free_text):
+        failures.append("Editorial/meta annotation phrases remain in the delivered Markdown.")
     if re.search(r"!\[[^\]]*\]\([^)]+\)", text_without_code):
         failures.append("Markdown image links remain; delete image links but keep captions.")
     if any(marker in text for marker in MOJIBAKE_MARKERS):
@@ -992,6 +1223,8 @@ def validate_basic_text(
         warnings.append("Line-ending English hyphenation candidates remain; visually confirm they are intentional.")
     validate_caption_note_artifacts(text_without_code, failures, warnings, documented_anomalies)
     validate_footnote_layout_text(text_without_code, failures)
+    validate_duplicate_footnote_text(text_without_code, failures)
+    validate_publication_footer_residue(text_without_code, failures)
     validate_formula_explanation_text(text_without_code, failures)
 
 
@@ -1028,6 +1261,95 @@ def footnote_markers_in_text(text: str) -> list[str]:
     return markers
 
 
+def normalize_footnote_marker(marker: str) -> str:
+    marker = marker.strip().strip("{}").lstrip("^")
+    fullwidth_digits = str.maketrans("０１２３４５６７８９", "0123456789")
+    marker = marker.translate(fullwidth_digits)
+    circled: dict[str, str] = {
+        "\u2460": "1",
+        "\u2461": "2",
+        "\u2462": "3",
+        "\u2463": "4",
+        "\u2464": "5",
+        "\u2465": "6",
+        "\u2466": "7",
+        "\u2467": "8",
+        "\u2468": "9",
+        "\u2469": "10",
+        "\u246a": "11",
+        "\u246b": "12",
+        "\u246c": "13",
+        "\u246d": "14",
+        "\u246e": "15",
+        "\u246f": "16",
+        "\u2470": "17",
+        "\u2471": "18",
+        "\u2472": "19",
+        "\u2473": "20",
+    }
+    if marker in circled:
+        return circled[marker]
+    if marker and all(char in circled for char in marker):
+        return "".join(circled[char] for char in marker)
+    return marker.lower()
+
+
+def footnote_marker_number(marker: str) -> int | None:
+    normalized = normalize_footnote_marker(marker)
+    return int(normalized) if re.fullmatch(r"\d{1,3}", normalized) else None
+
+
+def final_note_definition_marker(line: str) -> str | None:
+    clean = re.sub(r"^\s*(?:[-*]\s*)?(?:<(?:p|div|li)[^>]*>\s*)?", "", line.strip(), flags=re.I)
+    patterns = [
+        rf"^<sup>\s*\^?\{{?({FOOTNOTE_MARKER_PATTERN})\}}?\s*</sup>\s*:?\s+\S",
+        rf"^\[\^([^\]]+)\]:\s+\S",
+        rf"^\[({FOOTNOTE_MARKER_PATTERN})\]\s*:?\s+\S",
+        r"^(\d{1,3}|[\uFF10-\uFF19]{1,3}|[\u2460-\u2473])\s*(?:[.)\u3001\uff0e:\uff1a]|\s+)\s+\S",
+    ]
+    for pattern in patterns:
+        match = re.match(pattern, clean, flags=re.I)
+        if match:
+            return normalize_footnote_marker(match.group(1))
+    return None
+
+
+def final_note_definition_locations(text: str) -> dict[str, list[int]]:
+    start, end = endnote_section_bounds(text)
+    locations: dict[str, list[int]] = {}
+    if start is None or end is None:
+        return locations
+    lines = text.splitlines()
+    for line_no in range(start + 1, end):
+        if line_no < 1 or line_no > len(lines):
+            continue
+        marker = final_note_definition_marker(lines[line_no - 1])
+        if marker:
+            locations.setdefault(marker, []).append(line_no)
+    return locations
+
+
+def pre_endnote_footnote_marker_locations(text: str) -> dict[str, list[int]]:
+    end_start, end_end = endnote_section_bounds(text)
+    lines = text.splitlines()
+    ref_start = None
+    for idx, line in enumerate(lines, 1):
+        if REFERENCE_HEADING_RE.search(line.strip()):
+            ref_start = idx
+            break
+    locations: dict[str, list[int]] = {}
+    for line_no, line in enumerate(lines, 1):
+        in_endnotes = end_start is not None and end_start < line_no < (end_end or len(lines) + 1)
+        in_references = ref_start is not None and line_no >= ref_start
+        if in_endnotes or in_references:
+            continue
+        for marker in footnote_markers_in_text(line):
+            normalized = normalize_footnote_marker(marker)
+            if normalized:
+                locations.setdefault(normalized, []).append(line_no)
+    return locations
+
+
 def line_contains_footnote_marker(line: str, marker: str) -> bool:
     escaped = re.escape(marker)
     return bool(
@@ -1060,6 +1382,7 @@ def validate_formula_ledger(
     formulas: list[dict[str, Any]],
     final_formulas: list[str],
     display_formula_count: int,
+    text: str,
     page_count: int | None,
     ledger_path: Path | None,
     failures: list[str],
@@ -1071,6 +1394,8 @@ def validate_formula_ledger(
         failures.append(f"Formula ledger has {len(formulas)} entries but Markdown has {display_formula_count} display formulas.")
 
     normalized_final = [normalize_inline(formula) for formula in final_formulas]
+    lines = text.splitlines()
+    not_applicable_reasons: list[str] = []
     for entry in formulas:
         fid = entry.get("id", "<unknown>")
         if entry.get("verification_status") != "verified":
@@ -1105,9 +1430,25 @@ def validate_formula_ledger(
             entry.get("explanation_not_applicable") is True
             or str(entry.get("explanation_status") or "").strip().lower() in {"not_applicable", "n/a", "na"}
         )
+        if explanation_verified and explanation_not_applicable:
+            failures.append(
+                f"Formula ledger entry {fid} sets explanation_verified and explanation_not_applicable at the same time."
+            )
         if explanation_not_applicable:
-            if not str(entry.get("explanation_not_applicable_reason") or entry.get("explanation_notes") or "").strip():
+            reason = str(entry.get("explanation_not_applicable_reason") or entry.get("explanation_notes") or "").strip()
+            if reason:
+                not_applicable_reasons.append(normalize_inline(reason).lower())
+            else:
                 failures.append(f"Formula ledger entry {fid} marks explanation not applicable but gives no reason.")
+            candidate_range, candidate_preview = formula_explanation_candidate(
+                lines,
+                formula_end_line_from_entry(entry, lines),
+            )
+            if candidate_range:
+                failures.append(
+                    f"Formula ledger entry {fid} marks explanation not applicable, but a likely explanation paragraph exists "
+                    f"near final Markdown lines {candidate_range}: {candidate_preview[:180]!r}."
+                )
         elif not explanation_verified:
             failures.append(
                 f"Formula ledger entry {fid} lacks verified formula explanation evidence or explanation_not_applicable=true."
@@ -1119,6 +1460,13 @@ def validate_formula_ledger(
                 failures.append(f"Formula ledger entry {fid} lacks explanation_visual_checked_by_main_agent=true.")
             if not (entry.get("explanation_pdf_page") or entry.get("pdf_page")):
                 failures.append(f"Formula ledger entry {fid} lacks PDF page evidence for the formula explanation.")
+    if len(formulas) >= 4 and not_applicable_reasons:
+        repeated, count = Counter(not_applicable_reasons).most_common(1)[0]
+        if count > len(formulas) / 2:
+            warnings.append(
+                f"Formula ledger reuses the same explanation_not_applicable reason for {count}/{len(formulas)} formulas; "
+                "visually confirm this is not a blanket bypass."
+            )
 
 
 def validate_table_ledger(
@@ -1239,7 +1587,45 @@ def validate_footnote_ledger(
     marker_text = strip_markdown_code(text)
     end_start, end_end = endnote_section_bounds(text)
     marker_set = set(final_markers)
+    normalized_marker_set = {normalize_footnote_marker(marker) for marker in final_markers}
     body_marker_locations = body_footnote_marker_locations(marker_text)
+    pre_endnote_locations = pre_endnote_footnote_marker_locations(marker_text)
+    final_note_locations = final_note_definition_locations(marker_text)
+    document_marker_keys = set(pre_endnote_locations) | set(final_note_locations)
+    active_ledger_marker_keys: set[str] = set()
+    for entry in footnotes:
+        if not isinstance(entry, dict) or entry.get("not_applicable") or entry.get("removed_from_final"):
+            continue
+        marker = normalize_footnote_marker(str(entry.get("marker") or "").strip())
+        if marker:
+            active_ledger_marker_keys.add(marker)
+    if final_note_locations and not footnotes:
+        failures.append("Footnote definitions exist in the final Footnotes/Notes section, but footnote_ledger is empty.")
+    for marker in sorted(document_marker_keys - active_ledger_marker_keys, key=lambda item: (footnote_marker_number(item) or 10_000, item)):
+        source = "final note definition" if marker in final_note_locations else "body marker"
+        failures.append(
+            f"Footnote ledger does not cover {source} marker {marker!r}; rebuild/reconcile footnote_ledger before delivery."
+        )
+    for marker in sorted(set(final_note_locations) - set(pre_endnote_locations), key=lambda item: (footnote_marker_number(item) or 10_000, item)):
+        failures.append(
+            f"Footnote definition marker {marker!r} exists in the final Footnotes/Notes section but no matching body marker was found."
+        )
+    for marker in sorted(set(pre_endnote_locations) - set(final_note_locations), key=lambda item: (footnote_marker_number(item) or 10_000, item)):
+        failures.append(
+            f"Body footnote marker {marker!r} exists but no matching final Footnotes/Notes definition was found."
+        )
+    numeric_markers = sorted(
+        number
+        for number in {footnote_marker_number(marker) for marker in document_marker_keys}
+        if number is not None
+    )
+    if numeric_markers and 1 in numeric_markers:
+        present = set(numeric_markers)
+        missing = [number for number in range(1, max(present) + 1) if number not in present]
+        if missing:
+            failures.append(
+                f"Numeric footnote sequence has gap(s) {missing} between 1 and {max(present)}; restore missing markers/definitions or document a PDF-backed exception."
+            )
     multiple_allowed_markers: set[str] = set()
     for entry in footnotes:
         marker = str(entry.get("marker") or "").strip()
@@ -1271,7 +1657,7 @@ def validate_footnote_ledger(
             page_fields=["pdf_page"],
             image_fields=["pdf_page_image", "rendered_page_image"],
         )
-        if marker and marker not in marker_set:
+        if marker and marker not in marker_set and normalize_footnote_marker(marker) not in normalized_marker_set:
             failures.append(f"Footnote ledger entry {fid} marker {marker!r} is not present in the final Markdown.")
         final_marker_text = str(entry.get("final_marker_text") or "").strip()
         if final_marker_text and final_marker_text not in text:
@@ -1518,6 +1904,7 @@ def validate_ledgers(
         ledger.get("formula_ledger") or [],
         final_formulas,
         len(final_formulas),
+        text,
         page_count,
         ledger_path,
         failures,

@@ -123,6 +123,24 @@ def warning_lines(validator: dict[str, Any]) -> list[str]:
     return lines
 
 
+def progress_state_blockers(workdir: Path) -> list[str]:
+    try:
+        _run_state, progress, _issue_ledger, _scorecard = check_run_state.load_state(workdir)
+    except Exception as exc:
+        return [f"Could not load progress state: {exc}"]
+    units = progress.get("units", [])
+    summary = check_run_state.unit_status_summary(units if isinstance(units, list) else [])
+    blockers: list[str] = []
+    if not summary["all_units_verified"]:
+        blockers.append(
+            f"Validator and independent audit may pass, but {len(summary['open_units'])} progress unit(s) remain open; "
+            "generate status_report.md and verify the next unit before delivery."
+        )
+    if summary["blocked_units"]:
+        blockers.append(f"{len(summary['blocked_units'])} progress unit(s) are blocked.")
+    return blockers
+
+
 def previous_no_progress_count(workdir: Path, blockers: list[str]) -> int:
     previous_path = workdir / "validation_round_report.json"
     if not previous_path.exists():
@@ -151,12 +169,19 @@ def update_run_state(
     progress_summary = check_run_state.unit_status_summary(units if isinstance(units, list) else [])
     run_state["validator_passed"] = bool(validator.get("passed"))
     run_state["last_validation_at"] = utc_now()
-    if validator.get("passed") and independent_audit.get("passed"):
+    if validator.get("passed") and independent_audit.get("passed") and not blockers:
         run_state = check_run_state.update_run_state(workdir, run_state, progress_summary, issue_ledger, scorecard)
     else:
         run_state["delivery_status"] = "not_ready"
         run_state["current_phase"] = "validation_repair"
-        if no_progress_rounds >= 2:
+        if validator.get("passed") and independent_audit.get("passed") and blockers:
+            run_state["current_phase"] = "needs_user_visible_status"
+            run_state["next_action"] = (
+                "Validator and independent audit passed, but progress units or state gates remain open. "
+                "Generate status_report.md, report remaining units, then continue with the next open unit."
+            )
+            run_state["next_command"] = check_run_state.script_command("generate_status_report", "scripts/generate_status_report.py", workdir)
+        elif no_progress_rounds >= 2:
             run_state["current_phase"] = "needs_user_visible_status"
             run_state["next_action"] = "Validation blockers did not improve for two rounds. Generate status_report.md and report blockers before continuing."
             run_state["next_command"] = check_run_state.script_command("generate_status_report", "scripts/generate_status_report.py", workdir)
@@ -167,6 +192,19 @@ def update_run_state(
         run_state["validation_blockers"] = blockers
         run_state["no_progress_rounds"] = no_progress_rounds
         atomic_write_json(workdir / "run_state.json", run_state)
+        if run_state.get("current_phase") == "needs_user_visible_status":
+            subprocess.run(
+                [
+                    check_run_state.PYTHON_EXECUTABLE,
+                    str(SCRIPT_DIR / "generate_status_report.py"),
+                    "--workdir",
+                    str(workdir),
+                ],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+            )
     check_run_state.write_resume_note(workdir, run_state, progress_summary, issue_ledger, scorecard)
 
 
@@ -225,9 +263,11 @@ def main() -> int:
     warnings = warning_lines(validator)
     if not independent_audit.get("passed"):
         blockers.extend(independent_audit.get("blockers") or ["final_independent_audit.py failed"])
+    elif validator.get("passed"):
+        blockers.extend(progress_state_blockers(workdir))
     blockers = list(dict.fromkeys(blockers))
     no_progress = previous_no_progress_count(workdir, blockers)
-    passed = bool(validator.get("passed")) and bool(independent_audit.get("passed"))
+    passed = bool(validator.get("passed")) and bool(independent_audit.get("passed")) and not blockers
     report = {
         "version": REPORT_VERSION,
         "generated_at": utc_now(),

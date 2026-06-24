@@ -1153,8 +1153,47 @@ def initial_run_state(
     return run_state
 
 
-def corrected_md_path(pdf_path: Path, out_dir: Path) -> Path:
-    return out_dir / f"{pdf_path.stem}.corrected.md"
+GENERIC_STEMS = {
+    "source",
+    "paper",
+    "input",
+    "document",
+    "main",
+    "file",
+    "tmp",
+    "temp",
+    "draft",
+    "proofread",
+    ".proofread",
+    "work",
+}
+
+
+def clean_stem(name: str) -> str:
+    return re.sub(r"\.(?:corrected|draft|final)$", "", name, flags=re.I)
+
+
+def usable_delivery_stem(stem: str) -> bool:
+    cleaned = clean_stem(stem).strip()
+    return bool(cleaned) and cleaned.lower() not in GENERIC_STEMS and not cleaned.startswith(".")
+
+
+def delivery_stem(pdf_path: Path, md_path: Path | None, out_dir: Path) -> str:
+    candidates = [
+        pdf_path.stem,
+        clean_stem(md_path.stem) if md_path else "",
+        out_dir.name,
+        out_dir.parent.name if out_dir.parent != out_dir else "",
+    ]
+    for candidate in candidates:
+        candidate = clean_stem(candidate).strip()
+        if usable_delivery_stem(candidate):
+            return candidate
+    return clean_stem(out_dir.name).strip() or "paper"
+
+
+def corrected_md_path(pdf_path: Path, md_path: Path, out_dir: Path) -> Path:
+    return out_dir / f"{delivery_stem(pdf_path, md_path, out_dir)}.corrected.md"
 
 
 def initialize_corrected_md(draft_md: Path, corrected_md: Path) -> str:
@@ -1191,12 +1230,12 @@ def main() -> None:
 
     args.out.mkdir(parents=True, exist_ok=True)
     ledgers = build_ledgers(args.pdf, args.md)
-    corrected_md = corrected_md_path(args.pdf, args.out)
+    corrected_md = corrected_md_path(args.pdf, args.md, args.out)
     corrected_status = initialize_corrected_md(args.md, corrected_md)
     progress = build_progress_ledger(ledgers, args.md)
     paper_dir = args.paper_dir or args.out
     paper_dir.mkdir(parents=True, exist_ok=True)
-    final_delivery_path = paper_dir / f"{args.pdf.stem}.corrected.md"
+    final_delivery_path = paper_dir / f"{delivery_stem(args.pdf, args.md, args.out)}.corrected.md"
     run_state = initial_run_state(args.pdf, args.md, args.out, corrected_md, final_delivery_path)
     atomic_write_json(args.out / "review_ledgers.json", ledgers)
     atomic_write_json(args.out / "issue_ledger.json", initial_issue_ledger())

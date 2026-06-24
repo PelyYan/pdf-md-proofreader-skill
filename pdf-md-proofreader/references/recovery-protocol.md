@@ -47,6 +47,7 @@ Use the doctor phase as the authoritative recovery mode:
 
 - `encoding_recovery`: repair damaged state files before any content work.
 - `footnote_recovery`: rebuild markers, notes, and `footnote_ledger` together.
+- `front_matter_repair`: remove title-page/page-footer furniture or misplaced front-matter note text before rerunning validation.
 - `ledger_reconciliation`: rebind Markdown line ranges and evidence paths before validation.
 - `validation_repair`: fix validator blockers from the latest validation report.
 - `ready`: report and deliver.
@@ -124,6 +125,8 @@ Footnote rebuilds must be transactional:
 If mixed marker systems remain, or if body markers exist while `footnote_ledger` is empty, enter `footnote_recovery` and do not edit scorecard gates.
 
 After reconciliation, every body footnote ledger entry must bind to real final Markdown lines: `body_marker_md_line` or each `body_marker_md_lines` value must contain the marker, and `final_note_md_line` must be inside the final Footnotes/Notes section before References and start with the same marker.
+
+If `task_doctor.py` reports duplicated footnote text in the body, repair it in one transaction: remove the duplicated note text from the body/front matter, keep the body marker at the PDF location, keep a single final Footnotes/Notes entry, run `reconcile_review_ledgers.py`, then rerun validation.
 
 ## Validation Rounds
 

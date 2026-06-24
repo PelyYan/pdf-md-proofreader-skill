@@ -205,6 +205,8 @@ For two-column pages, do not rely on whole-page text extraction or global y/x so
 
 For any page with footnotes, page-bottom notes, formulas, or tables inserted between body paragraphs, perform a linear assembly check even if the page is single-column. Body text, formulas, and tables must follow the PDF visual order. Footnote text may move to the final Footnotes/Notes section, but the body marker must remain at the PDF location.
 
+For title pages and journal first pages, check that author notes, acknowledgments, email/correspondence notes, publication metadata, copyright lines, download/source footers, and page-number furniture are not inserted into the article body. If a note is moved to Footnotes/Notes, the same note text must not remain duplicated in the body.
+
 When the PDF itself visibly contains an odd reference such as `Figure )`, `Table.`, `Appendix Tables -`, or missing appendix/table numbers, do not silently "fix" it from context. Either preserve the PDF wording and add a verified entry to `source_anomaly_ledger`, or report the ambiguity. This prevents automatic cleanup from changing text that genuinely appears in the PDF.
 
 ### 6. Correct Formulas With A Formula Ledger
@@ -287,6 +289,7 @@ Fully verify references, footnotes, and English summaries:
 - Check author names, initials, years, article titles, journal names, volume/issue/pages, DOI, Chinese punctuation-adjacent text, and capitalization.
 - For English summaries/abstracts, check line-break hyphenation, apostrophes, Greek words/symbols, and terms like TFP, labor share, IV, DID, OLS, standard error, fixed effects.
 - Footnote markers must point to the right note. Default body footnotes to a final `## Footnotes` or `## Notes` section immediately before References while preserving the body marker at the PDF location.
+- A footnote note text must appear in only one final location. Do not leave a long note both inline in the body and again in the final Footnotes/Notes section.
 - Footnotes are a hard gate. Read `references/footnote-and-linear-assembly.md` for footnote ledger fields, endnote exceptions, and linear-assembly checks.
 - Footnote rebuilds must be transactional. If mixed marker systems remain, or if body markers exist while `footnote_ledger` is empty, enter recovery mode through `task_doctor.py` and do not edit scorecard gates until markers, notes, and ledger entries are aligned.
 
@@ -327,6 +330,7 @@ The final file must satisfy:
 - The paper-directory deliverable `<paper-stem>.corrected.md` exists and matches the Markdown passed to `final_readiness_check.py`.
 - No Markdown image links.
 - No replacement characters, obvious mojibake, or marker artifacts.
+- No HTML comments or agent/editorial scaffolding such as `<!-- ... -->`, `PDF text-layer artifact`, `glued footnote`, `agent note`, `TODO`, or `FIXME`.
 - No LaTeX/marker residue such as `\begin{tabular}`, math-wrapped reference fragments, duplicated formula fragments, missing figure labels, or split DOI/URL artifacts.
 - Balanced display math fences.
 - No empty or malformed table blocks.
@@ -337,6 +341,10 @@ The final file must satisfy:
 - Every image link recorded in `figure_ledger` is removed from the final Markdown and its caption is preserved.
 - Figure captions and notes have no duplicated or truncated OCR/list fragments.
 - Footnotes moved to a final Footnotes/Notes section before references unless the user explicitly requests a different style; references and English abstract/summary checked.
+- No duplicated footnote note text remains in both the article body and the final Footnotes/Notes section.
+- Every final Footnotes/Notes definition has a matching body marker, every body marker has a final definition, numeric footnote sequences have no unexplained gaps, and no footnote definition text remains as a body paragraph or list item.
+- No PDF page furniture remains in the article body/front matter: page headers, journal page footers, download/source lines, copyright/permissions lines, and publication metadata must be removed unless verified as article content.
+- Key quantitative body claims from the PDF, especially percentages, percentage-point claims, and currency amounts, are preserved in the corrected Markdown.
 - Footnote ledger line evidence points to real final Markdown lines: body marker lines contain that marker, and `final_note_md_line` is inside the Footnotes/Notes section before References and starts with the same marker.
 - No isolated body footnote marker line such as `<sup>8</sup>` and no repeated body footnote marker unless the PDF really repeats that marker and `footnote_ledger` documents `allow_multiple_body_markers: true`.
 - No PDF-backed high-risk OCR confusion such as `AI` becoming `Al` or `A1` in titles, abstracts, figure/table notes, formula explanations, or references.

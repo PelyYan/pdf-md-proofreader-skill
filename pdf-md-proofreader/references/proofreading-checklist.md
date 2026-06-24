@@ -83,6 +83,7 @@ Never deliver a pipe table where the separator row appears after multiple header
 
 - Footnote markers occur at the correct text location.
 - Footnote text is complete and associated with the right marker.
+- Every final Footnotes/Notes definition has a body marker, every body marker has a final definition, and numeric footnote sequences have no unexplained gaps.
 - Default body footnotes to a `## Footnotes` or `## Notes` section before References.
 - Preserve author contact, funding, and acknowledgments.
 - Do not merge page-bottom footnote text into the body paragraph.

@@ -29,11 +29,12 @@ The current version strengthens the workflow for long academic papers where a si
 Highlights:
 
 - Added a final independent audit gate that checks the corrected Markdown without trusting ledger self-reports.
+- Added hard footnote-completeness checks so orphan footnote definitions, missing body anchors, numeric footnote gaps, body-resident footnote text, and incomplete footnote ledger coverage cannot pass `READY`.
 - Expanded `final_readiness_check.py` so delivery requires the validator, encoding guard, independent audit, scorecard gates, and paper-directory deliverable match to pass together.
 - Improved resumable execution with `task_doctor.py`, `run_validation_round.py`, `generate_status_report.py`, durable `next_command` fields, and clearer recovery behavior after context compaction or interrupted runs.
 - Strengthened ledger normalization and reconciliation for formulas, tables, figures, footnotes, reading-order evidence, and source anomalies.
 - Improved two-column and mixed-layout handling through candidate reading-order extraction plus visual verification requirements.
-- Improved Chinese and English footnote handling, including endnote-style output before references and safer handling of circled Chinese footnote markers.
+- Improved Chinese and English footnote handling, including endnote-style output before references, safer handling of circled Chinese footnote markers, and stronger checks that every note definition is attached to a real body marker.
 - Tightened table, figure caption, reference, formula-residual, OCR-artifact, and encoding checks to catch errors that can survive ordinary Markdown validation.
 - Added more Windows/NAS-friendly atomic file writing and UTF-8/UTF-8-SIG handling.
 

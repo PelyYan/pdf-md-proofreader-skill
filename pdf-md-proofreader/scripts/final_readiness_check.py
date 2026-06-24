@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -150,20 +151,109 @@ def sha256_file(path: Path) -> str:
 
 
 def default_delivery_dir(workdir: Path) -> Path:
-    current = workdir
-    work_names = {"work", "pdf-md-proofread", "pdf-md-proofreader", "pdf-md-proofreading"}
-    while current.name.lower() in work_names and current.parent != current:
-        current = current.parent
+    current = workdir.resolve()
+    workflow_dirs = {"pdf-md-proofread", "pdf-md-proofreader", "pdf-md-proofreading"}
+    for candidate in [current, *current.parents]:
+        name = candidate.name.lower()
+        if name == "work" and candidate.parent != candidate:
+            return candidate.parent
+        if name in workflow_dirs and candidate.parent != candidate:
+            if candidate.parent.name.lower() == "work" and candidate.parent.parent != candidate.parent:
+                return candidate.parent.parent
+            return candidate.parent
     return current
+
+
+def path_inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+    except OSError:
+        return False
+
+
+GENERIC_STEMS = {
+    "source",
+    "paper",
+    "input",
+    "document",
+    "main",
+    "file",
+    "tmp",
+    "temp",
+    "draft",
+    "proofread",
+    ".proofread",
+    "work",
+}
+
+
+def clean_stem(name: str) -> str:
+    return re.sub(r"\.(?:corrected|draft|final)$", "", name, flags=re.I)
+
+
+def usable_delivery_stem(stem: str) -> bool:
+    cleaned = clean_stem(stem).strip()
+    return bool(cleaned) and cleaned.lower() not in GENERIC_STEMS and not cleaned.startswith(".")
+
+
+def delivery_stem(pdf: Path, md: Path | None, workdir: Path) -> str:
+    candidates = [
+        pdf.stem,
+        clean_stem(md.stem) if md else "",
+        workdir.name,
+        workdir.parent.name if workdir.parent != workdir else "",
+    ]
+    for candidate in candidates:
+        candidate = clean_stem(candidate).strip()
+        if usable_delivery_stem(candidate):
+            return candidate
+    return clean_stem(workdir.name).strip() or "paper"
+
+
+def delivery_candidates(raw: str, pdf: Path, md: Path, workdir: Path) -> list[Path]:
+    default_dir = default_delivery_dir(workdir)
+    expected_name = f"{delivery_stem(pdf, md, workdir)}.corrected.md"
+    candidates: list[Path] = []
+    if raw:
+        raw_path = Path(raw)
+        if not usable_delivery_stem(raw_path.stem):
+            candidates.extend([default_dir / expected_name, md.parent / expected_name])
+        if raw_path.is_absolute():
+            candidates.append(raw_path)
+        else:
+            candidates.extend([md.parent / raw_path, default_dir / raw_path, workdir / raw_path])
+    else:
+        candidates.append(default_dir / expected_name)
+        candidates.append(md.parent / expected_name)
+        if md.name == expected_name and not path_inside(md, workdir):
+            candidates.append(md)
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key not in seen:
+            unique.append(candidate)
+            seen.add(key)
+    return unique
 
 
 def delivery_path_blockers(run_state: dict[str, Any], pdf: Path, md: Path, workdir: Path) -> tuple[list[str], str]:
     raw = str(run_state.get("final_delivery_path") or "").strip()
-    expected = Path(raw) if raw else default_delivery_dir(workdir) / f"{pdf.stem}.corrected.md"
+    candidates = delivery_candidates(raw, pdf, md, workdir)
+    expected = next((candidate for candidate in candidates if candidate.exists()), candidates[0])
     blockers: list[str] = []
     if not expected.exists():
-        blockers.append(f"Final deliverable is missing at {expected}")
+        locations = "; ".join(str(candidate) for candidate in candidates)
+        blockers.append(f"Final deliverable is missing. Checked: {locations}")
         return blockers, str(expected)
+    if not usable_delivery_stem(expected.stem):
+        blockers.append(
+            f"Final deliverable name uses a generic stem: {expected.name}. "
+            "Use a paper-identifying name such as <paper-stem>.corrected.md."
+        )
     try:
         same_path = expected.resolve() == md.resolve()
     except OSError:
@@ -290,6 +380,13 @@ def main() -> int:
         and not blockers
         else "NOT READY"
     )
+    if verdict == "READY" and not args.no_state_update:
+        run_state["doctor_blockers"] = []
+        run_state["doctor_warnings"] = []
+        run_state["doctor_snapshot_status"] = "cleared_after_ready"
+        run_state["doctor_snapshot_cleared_at"] = utc_now()
+        atomic_write_json(workdir / "run_state.json", run_state)
+        check_run_state.write_resume_note(workdir, run_state, progress_summary, issue_ledger, scorecard)
     if verdict != "READY" and not args.no_state_update:
         previous_phase = str(run_state.get("current_phase") or "").strip()
         generic_phases = {"", "ready", "delivery_ready", "final_readiness", "final_readiness_repair", "validation"}

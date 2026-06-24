@@ -269,9 +269,9 @@ def compute_next_action(
 
 def required_references_for_phase(phase: str) -> list[str]:
     refs = ["references/resumable-workflow.md"]
-    if phase in {"encoding_recovery", "ledger_reconciliation", "footnote_recovery", "needs_user_visible_status"}:
+    if phase in {"encoding_recovery", "ledger_reconciliation", "footnote_recovery", "front_matter_repair", "needs_user_visible_status"}:
         refs.append("references/recovery-protocol.md")
-    if "footnote" in phase:
+    if "footnote" in phase or phase == "front_matter_repair":
         refs.append("references/footnote-and-linear-assembly.md")
     if "table" in phase or phase == "ledger_reconciliation":
         refs.append("references/table-format-standards.md")
@@ -426,6 +426,10 @@ def update_run_state(
             run_state["current_phase"] = "delivery_ready"
             run_state["next_action"] = "Deliver corrected Markdown."
             run_state["next_command"] = {"kind": "deliver", "workdir": str(workdir)}
+            run_state["doctor_blockers"] = []
+            run_state["doctor_warnings"] = []
+            run_state["doctor_snapshot_status"] = "cleared_after_ready"
+            run_state["doctor_snapshot_cleared_at"] = now
         else:
             run_state["delivery_status"] = "not_ready"
             run_state["ready_blockers"] = reasons

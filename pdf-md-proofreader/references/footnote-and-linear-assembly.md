@@ -18,8 +18,10 @@ Default to endnotes for body footnotes:
 - Keep the body marker at the PDF location, using `<sup>n</sup>` or `[^n]`.
 - Move the footnote text to a `## Footnotes`, `## Notes`, or equivalent section immediately before References.
 - Order notes by first appearance in the body, not by PDF page.
+- Ensure every final note definition has a matching body marker and every body marker has a final note definition. Numeric body footnotes should not skip numbers unless a PDF-backed exception is recorded.
 - Keep table notes under their tables; they are not body footnotes.
 - Keep title-page author affiliations, corresponding-author notes, article history, DOI, and email notes near the front matter when that is clearer. Do not mix them with numbered body footnotes unless the PDF does.
+- When a title-page or page-bottom note is moved to Footnotes/Notes, remove the full note text from the body/front matter and leave only the appropriate marker or concise front-matter metadata. The same long note text must not appear twice.
 
 Do not leave page-bottom footnote text inside body paragraphs, between formulas, or between a paragraph and the table/figure it introduces.
 
@@ -41,6 +43,8 @@ If the final note location is blank, the footnote hard gate fails.
 
 Line evidence must be self-consistent: every cited body marker line must contain the same marker, and `final_note_md_line` must be inside the final Footnotes/Notes section before References and start with the same marker. Do not mark a footnote verified when the line number still points to an old body paragraph or a reference entry.
 
+The ledger must cover the final Markdown, not only the entries that survived earlier processing. If the final Markdown has more note definitions or body markers than `footnote_ledger` covers, if the Footnotes/Notes section has orphan definitions, if body markers lack definitions, or if a numeric sequence has unexplained gaps, the footnote hard gate fails.
+
 ## Linear Assembly Check
 
 Perform a linear assembly check whenever a page contains any of these:
@@ -60,6 +64,7 @@ For each such page, verify:
 - No body footnote marker is left as a standalone line. Attach it to the sentence where the PDF marker appears or remove it if it is a duplicate.
 - No line-break hyphenated English word is split across an inserted figure, table, caption, note, or page break; merge the word and place the intervening object at the visually correct PDF location.
 - Page headers, running titles, page numbers, and journal furniture are removed unless they are article content.
+- Title-page notes, acknowledgments, correspondence/email notes, publication footers, copyright/permissions lines, and download/source lines are either placed in the correct note/front-matter location or removed as page furniture; they must not interrupt the first body paragraphs.
 
 Do not use a whole-page text extraction as final text when it places footnotes before the paragraph continues or inserts table text in the wrong place.
 
@@ -102,6 +107,8 @@ Set formula explanation evidence explicitly in `formula_ledger`: `explanation_ve
 Treat these as P0/P1 issues:
 
 - `<sup>n</sup> Footnote text...` appears in the middle of a body section instead of the Footnotes/Notes section.
+- The same long footnote text appears once in the body/front matter and again in the final Footnotes/Notes section.
+- Journal page footers, copyright/permissions lines, download/source lines, or publication metadata remain as ordinary article text.
 - A line contains only `<sup>n</sup>` or `[^n]` in the body.
 - The same numbered body footnote marker appears twice without `allow_multiple_body_markers: true` evidence.
 - A paragraph ends with `Secondly,` and the next block is footnote text or a footnote formula.
